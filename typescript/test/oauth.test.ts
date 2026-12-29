@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 
-import { auth } from "@modelcontextprotocol/sdk/client/auth.js";
+import { auth, discoverOAuthServerInfo } from "@modelcontextprotocol/sdk/client/auth.js";
 
 import {
   memoryStore,
@@ -338,4 +338,59 @@ test("concurrent forced refreshes refresh once, and one refused for good throws 
   expect(refused).toBeInstanceOf(TokenError);
   expect((refused as TokenError).reconnect).toBe(true);
   expect(await store.get("install", "tokens")).toBeUndefined();
+});
+
+test("adopt takes a sign-in made before Prong once, and a new sign-in takes the plan's client", async () => {
+  const { as, fetch } = authorizationServer();
+  as.refreshToken = "theirs";
+  const store = memoryStore();
+  const { p, sent } = provider(store, fetch, "install", { use: "dcr" });
+  const adoption = {
+    discovery: await discoverOAuthServerInfo(serverUrl, { fetchFn: fetch }),
+    tokenEndpoint: "https://as.example/token",
+    client: {
+      client_id: "before",
+      client_secret: "s",
+      token_endpoint_auth_method: "client_secret_post",
+    },
+    tokens: {
+      access_token: "old",
+      token_type: "Bearer",
+      refresh_token: "theirs",
+    },
+  };
+  // A client and tokens go to no other endpoint than the one they were used at before.
+  const moved = p.adopt({ ...adoption, tokenEndpoint: "https://old.example/token" });
+  expect(await moved.catch((error: unknown) => error)).toBeInstanceOf(SignInError);
+
+  expect(await p.adopt(adoption)).toBe(true);
+  expect((await p.tokens())?.access_token).toBe("access-1");
+  expect([as.clients, as.secrets]).toEqual([["before"], ["s"]]);
+  // Run again, it doesn't put back the refresh token since rotated.
+  expect(await p.adopt(adoption)).toBe(false);
+  expect((await p.tokens())?.access_token).toBe("access-1");
+
+  // A new sign-in is sent with the plan's client, since the old one may not have this redirect URL. The user abandons it,
+  // and the server refuses their access token: it's still refreshed with the old client.
+  expect(await auth(p, { serverUrl, fetchFn: p.fetch })).toBe("REDIRECT");
+  expect(sent.at(-1)?.searchParams.get("client_id")).toBe("registered-1");
+  await p.fetch(serverUrl, { headers: { Authorization: "Bearer access-1" } });
+  expect((await p.tokens())?.access_token).toBe("access-2");
+  expect(as.clients).toEqual(["before", "before"]);
+  await signIn(p, sent, as);
+  await p.refresh();
+  expect(as.clients).toEqual(["before", "before", "registered-1", "registered-1"]);
+
+  // Tokens another client was given can't be refreshed with the agent's own.
+  const held = oauthProvider({
+    store,
+    install: "held",
+    signIn: { use: "agentRegistered", clientId: "mine" },
+    redirectUrl: "https://agent.example/callback",
+    clientMetadata: {},
+    redirectToAuthorization: () => {},
+    agentClients: () => ({ issuer: "https://as.example" }),
+    fetch,
+  });
+  expect(await held.adopt(adoption).catch((error: unknown) => error)).toBeInstanceOf(SignInError);
 });

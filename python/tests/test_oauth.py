@@ -255,6 +255,51 @@ class OAuthProviderTest(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_adopt_takes_a_sign_in_made_before_prong_once_and_a_new_sign_in_takes_the_plans_client(self):
+        async def run(plans, signs_in_as):
+            auth_server, store = AuthorizationServer(), memory_store()
+            auth_server.refresh_token = "theirs"
+            p, sent = provider(store, auth_server, "install", plans)
+            http = httpx2.AsyncClient(transport=httpx2.MockTransport(auth_server.handle))
+            adoption = {
+                "client": {"client_id": "before", "client_secret": "s",
+                           "token_endpoint_auth_method": "client_secret_post"},
+                "tokens": {"access_token": "old", "token_type": "Bearer", "refresh_token": "theirs"},
+                "http_client": http,
+            }
+            # A client and tokens go to no other endpoint than the one they were used at before.
+            with self.assertRaises(SignInError):
+                await p.adopt(token_endpoint="https://old.example/token", **adoption)
+            self.assertTrue(await p.adopt(token_endpoint="https://as.example/token", **adoption))
+            self.assertEqual((await get(p, auth_server)).status_code, 200)
+            self.assertEqual(((await p.tokens())["access_token"], auth_server.secrets, sent), ("access-1", ["s"], []))
+            # Run again, it doesn't put back the refresh token since rotated.
+            self.assertFalse(await p.adopt(token_endpoint="https://as.example/token", **adoption))
+            await p.refresh(http)
+            self.assertEqual((await p.tokens())["access_token"], "access-2")
+
+            # The server refuses the access token, and the user signs in again: with the plan's client, since the old
+            # one may not have this redirect URL. The old one still refreshes its own tokens if they abandon that.
+            for abandon in (True, False):
+                saved = await store.get("install", "tokens")
+                await store.set("install", "tokens", {**saved, "access_token": "refused"})
+                p, sent = provider(store, auth_server, "install", plans)
+                p.abandon = abandon
+                if abandon:
+                    with self.assertRaises(Exception):
+                        await get(p, auth_server)
+                    self.assertEqual(auth_server.secrets, ["s", "s"])
+                    await p.refresh(http)
+                    self.assertEqual(auth_server.secrets, ["s", "s", "s"])
+                else:
+                    self.assertEqual((await get(p, auth_server)).status_code, 200)
+                self.assertEqual(parse_qs(urlparse(sent[-1]).query)["client_id"], [signs_in_as])
+            await p.refresh(http)
+            self.assertEqual(auth_server.secrets, ["s", "s", "s"])
+
+        asyncio.run(run({"use": "dcr"}, "registered-1"))
+        asyncio.run(run({"use": "preregistered", "clientId": "theirs"}, "theirs"))
+
     def test_a_clients_secret_goes_only_to_the_authorization_server_its_registered_with(self):
         async def run():
             server, store = Moving(), memory_store()

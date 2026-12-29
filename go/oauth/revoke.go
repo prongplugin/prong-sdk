@@ -77,9 +77,14 @@ func RevokeTokens(ctx context.Context, o RevokeOptions) (reports.OutcomeKind, er
 		}
 	default:
 		var saved Client
-		ok, err := get(keyClient, &saved)
-		if err != nil {
-			return "", err
+		ok := t.Client != nil
+		if ok {
+			saved = *t.Client
+		} else {
+			var err error
+			if ok, err = get(keyClient, &saved); err != nil {
+				return "", err
+			}
 		}
 		if ok {
 			id, client = saved.ID, &AgentClient{Issuer: saved.Issuer, Secret: saved.Secret, TokenAuth: saved.TokenAuth}

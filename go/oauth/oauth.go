@@ -89,6 +89,9 @@ type Tokens struct {
 	Scope        *string   `json:"scope,omitempty"`
 	ExpiresAt    time.Time `json:"expires_at,omitzero"`
 	Issuer       string    `json:"issuer,omitempty"`
+	// Client is the one Adopt was given with these tokens, set by Adopt. It refreshes and revokes them, and nothing
+	// else: a new sign-in, which may come back to another redirect URL than it's registered with, takes the plan's.
+	Client *Client `json:"client,omitempty"`
 }
 
 // discovery is where discovery found a server's authorization server, and what both said of themselves.
@@ -249,6 +252,76 @@ func (h *Handler) SetClient(ctx context.Context, c Client) error {
 	return h.set(ctx, keyClient, &c)
 }
 
+// Adoption is a sign-in made before the install came to Prong, as your own code kept it.
+type Adoption struct {
+	// ServerURL is the server's URL, from the plan.
+	ServerURL string
+	// TokenEndpoint is where you refresh these tokens today. The client and tokens are taken only if the server's
+	// authorization server still has its token endpoint there.
+	TokenEndpoint string
+	// Client is the client the tokens were issued to. Its Issuer isn't needed.
+	Client Client
+	// Tokens are the user's tokens. ExpiresAt is when the access token expires: without it, they're refreshed at their
+	// first use.
+	Tokens Tokens
+}
+
+// Adopt gives the install a sign-in your own code made before it used Prong, so that the user needn't sign in again.
+// It says whether the install took it: one that has tokens keeps those, so a migration that runs twice doesn't put
+// back a refresh token since rotated. Stop refreshing the tokens yourself first, since many providers end the grant
+// when a rotated refresh token is used again.
+//
+// It fails with a *SignInError where the tokens can't be used through Prong's plan: the server's authorization server
+// has another token endpoint, or the plan signs in with a client your agent holds and the tokens are another's. Then
+// leave the install as it is until its user signs in again.
+func (h *Handler) Adopt(ctx context.Context, a Adoption) (bool, error) {
+	if a.ServerURL == "" || a.TokenEndpoint == "" || a.Client.ID == "" || a.Tokens.AccessToken == "" {
+		return false, errors.New("oauth: ServerURL, TokenEndpoint, Client.ID and Tokens.AccessToken are required")
+	}
+	held := h.use == plugin.RegistrationAgentRegistered || h.use == plugin.RegistrationHostClient
+	if held && a.Client.ID != h.agentID {
+		return false, refuse("the plan signs in with another client than the one these tokens were issued to")
+	}
+	d, err := h.discover(ctx, nil, a.ServerURL)
+	if err != nil {
+		return false, err
+	}
+	if at := d.endpoint("token"); at != a.TokenEndpoint {
+		return false, refuse(fmt.Sprintf("the server's token endpoint is %s, not %s, which gave these tokens", at, a.TokenEndpoint))
+	}
+	c, t := a.Client, a.Tokens
+	c.Issuer, t.Issuer = d.AuthorizationServer, d.AuthorizationServer
+	if t.TokenType == "" {
+		t.TokenType = "Bearer"
+	}
+	if t.ExpiresAt.IsZero() {
+		t.ExpiresAt = time.Now()
+	}
+	t.Client = nil
+	customers := h.use == plugin.RegistrationCustomerRegistered
+	if !held && !customers {
+		t.Client = &c
+	}
+	taken := false
+	err = h.store.Lock(ctx, h.o.Install, func(ctx context.Context) error {
+		var kept Tokens
+		if ok, err := h.get(ctx, keyTokens, &kept); err != nil || ok {
+			return err
+		}
+		if err := h.set(ctx, keyDiscovery, d); err != nil {
+			return err
+		}
+		if customers {
+			if err := h.set(ctx, keyClient, &c); err != nil {
+				return err
+			}
+		}
+		taken = true
+		return h.set(ctx, keyTokens, &t)
+	})
+	return taken && err == nil, err
+}
+
 // TokenSource is the install's tokens for the transport, refreshed first when they expire within RefreshBefore, or nil
 // when it has none, so the server's 401 starts a sign-in.
 func (h *Handler) TokenSource(ctx context.Context) (oauth2.TokenSource, error) {
@@ -349,7 +422,10 @@ func (h *Handler) refresh(ctx context.Context, current *Tokens) (fresh *Tokens, 
 	case current.Issuer != "" && !sameIssuer(current.Issuer, d.AuthorizationServer):
 		return nil, refuse("the install's tokens are another authorization server's"), nil
 	}
-	c, err := h.client(ctx, &d, false)
+	c := current.Client
+	if c == nil {
+		c, err = h.client(ctx, &d, false)
+	}
 	if err != nil {
 		return nil, err, nil
 	}
@@ -378,7 +454,7 @@ func (h *Handler) refresh(ctx context.Context, current *Tokens) (fresh *Tokens, 
 	if fresh.RefreshToken == "" {
 		fresh.RefreshToken = current.RefreshToken
 	}
-	fresh.Issuer = current.Issuer
+	fresh.Issuer, fresh.Client = current.Issuer, current.Client
 	if fresh.Issuer == "" {
 		fresh.Issuer = d.AuthorizationServer
 	}
@@ -604,7 +680,7 @@ func (h *Handler) client(ctx context.Context, d *discovery, register bool) (*Cli
 		var t Tokens
 		if ok, err := h.get(ctx, keyTokens, &t); err != nil {
 			return nil, err
-		} else if !ok {
+		} else if !ok || t.Client != nil {
 			return pin(Client{ID: h.document, Issuer: issuer})
 		}
 	}

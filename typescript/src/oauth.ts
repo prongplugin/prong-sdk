@@ -46,6 +46,24 @@ export type OAuthClientInformation = {
   issuer?: string;
 };
 
+/** Adoption is a sign-in made before the install came to Prong, as your own code kept it. */
+export type Adoption = {
+  /** Discovery is what the MCP SDK's discoverOAuthServerInfo(url) gives for the plan's URL. */
+  discovery: DiscoveryState;
+  /**
+   * TokenEndpoint is where you refresh these tokens today. The client and tokens are taken only if the server's
+   * authorization server still has its token endpoint there.
+   */
+  tokenEndpoint: string;
+  /** Client is the client the tokens were issued to. Its issuer isn't needed. */
+  client: OAuthClientInformation;
+  /**
+   * Tokens are the user's tokens. ExpiresAt is when the access token expires (ms since the epoch): without it, they're
+   * refreshed at their first use. Leave expires_in out: it counts from when the token was given.
+   */
+  tokens: Omit<SavedTokens, "expires_in" | "client">;
+};
+
 /** OAuthTokens are what a token endpoint gave, stamped with the authorization server that gave them (issuer). */
 export type OAuthTokens = {
   access_token: string;
@@ -58,7 +76,14 @@ export type OAuthTokens = {
 };
 
 /** SavedTokens are an install's tokens as the store keeps them, with when the access token expires (ms since the epoch). */
-export type SavedTokens = OAuthTokens & { expiresAt?: number };
+export type SavedTokens = OAuthTokens & {
+  expiresAt?: number;
+  /**
+   * Client is the one adopt was given with these tokens. It refreshes and revokes them, and nothing else: a new sign-in,
+   * which may come back to another redirect URL than it's registered with, takes the plan's.
+   */
+  client?: OAuthClientInformation;
+};
 
 /** AuthorizationServerMetadata is the parts of RFC 8414's metadata a sign-in reads. */
 export type AuthorizationServerMetadata = {
@@ -231,9 +256,24 @@ export interface OAuthProvider {
    */
   setClient(client: OAuthClientInformation): Promise<void>;
   /**
+   * adopt gives the install a sign-in your own code made before it used Prong, so that the user needn't sign in again.
+   * It says whether the install took it: one that has tokens keeps those, so a migration that runs twice doesn't put
+   * back a refresh token since rotated. Stop refreshing the tokens yourself first, since many providers end the grant
+   * when a rotated refresh token is used again.
+   *
+   * It throws a SignInError where the tokens can't be used through Prong's plan: the server's authorization server has
+   * another token endpoint, or the plan signs in with a client your agent holds and the tokens are another's. Then
+   * leave the install as it is until its user signs in again.
+   *
+   *   await provider.adopt({ discovery: await discoverOAuthServerInfo(url), tokenEndpoint, client: { client_id },
+   *     tokens: { access_token, refresh_token, token_type: "Bearer", expiresAt } });
+   */
+  adopt(adoption: Adoption): Promise<boolean>;
+  /**
    * tokens gives the install's tokens, refreshing them first, under the store's lock, when the access token expires
    * within refreshBeforeMs. A refresh the authorization server refuses for good deletes them, so the next request
-   * signs in again; one that fails otherwise leaves them for the server to refuse.
+   * signs in again; one that fails otherwise leaves them for the server to refuse. Adopted tokens come without their
+   * refresh token, which the MCP SDK would send with the plan's client: refresh and fetch use it with its own.
    */
   tokens(): Promise<OAuthTokens | undefined>;
   /**
@@ -260,7 +300,7 @@ export interface OAuthProvider {
   /**
    * fetch is the transport's fetch: give it as the transport's fetch option. A challenge that names no scope is given the
    * plan's, so the SDK asks for those rather than everything the server lists, and the scope a challenge asks for is
-   * kept for signInScope.
+   * kept for signInScope. When the server refuses an adopted access token, it refreshes that and tries once more.
    */
   fetch: FetchLike;
   /**
@@ -330,13 +370,10 @@ export function oauthProvider(options: OAuthProviderOptions): OAuthProvider {
     }
     // A new sign-in to a server connected by URL takes the document wherever it's taken, ahead of a client registered
     // before; tokens issued to that client are only good with it.
-    if (
-      !signIn &&
-      document &&
-      !(await get("tokens")) &&
-      metadata?.client_id_metadata_document_supported === true
-    )
-      return pin({ client_id: document, issuer });
+    if (!signIn && document && metadata?.client_id_metadata_document_supported === true) {
+      const tokens = await get("tokens");
+      if (!tokens || tokens.client) return pin({ client_id: document, issuer });
+    }
     const cached = await store.client(issuer, options.redirectUrl);
     if (!cached || (use === "dcr" && cached.client_id === options.clientMetadataUrl)) return undefined;
     return pin(cached);
@@ -354,7 +391,7 @@ export function oauthProvider(options: OAuthProviderOptions): OAuthProvider {
     if (current.issuer && !sameIssuer(current.issuer, issuer))
       throw new SignInError("The install's tokens are another authorization server's");
     try {
-      const client = await self.clientInformation();
+      const client = current.client ?? (await self.clientInformation());
       if (!client) throw new SignInError("The install has no client to refresh with");
       const metadata = discovery.authorizationServerMetadata;
       const endpoint = metadata?.token_endpoint ?? new URL("/token", issuer).href;
@@ -378,6 +415,7 @@ export function oauthProvider(options: OAuthProviderOptions): OAuthProvider {
         refresh_token: typeof t.refresh_token === "string" && t.refresh_token ? t.refresh_token : current.refresh_token,
         issuer: current.issuer ?? issuer,
       });
+      if (current.client) fresh.client = current.client;
       await set("tokens", fresh);
       return fresh;
     } catch (error) {
@@ -387,8 +425,8 @@ export function oauthProvider(options: OAuthProviderOptions): OAuthProvider {
   };
   const unsaved = (saved: SavedTokens | undefined): OAuthTokens | undefined => {
     if (!saved) return undefined;
-    const { expiresAt: _, ...tokens } = saved;
-    return tokens;
+    const { expiresAt: _, client, refresh_token, ...tokens } = saved;
+    return client || !refresh_token ? tokens : { ...tokens, refresh_token };
   };
 
   const provider: OAuthProvider = {
@@ -428,6 +466,38 @@ export function oauthProvider(options: OAuthProviderOptions): OAuthProvider {
       if (client.client_secret && !client.issuer)
         throw new SignInError("A client with a secret needs the issuer it's registered with");
       await set("client", client);
+    },
+    async adopt({ discovery, tokenEndpoint, client, tokens }) {
+      const heldId =
+        use === "agentRegistered"
+          ? signIn?.clientId
+          : use === "hostClient" && signIn?.hostClient
+            ? options.hostClients?.(signIn.hostClient)?.clientId
+            : undefined;
+      const isHeld = use === "agentRegistered" || use === "hostClient";
+      if (isHeld && client.client_id !== heldId)
+        throw new SignInError(
+          "The plan signs in with another client than the one these tokens were issued to"
+        );
+      const issuer = discovery.authorizationServerUrl;
+      const at = discovery.authorizationServerMetadata?.token_endpoint ?? new URL("/token", issuer).href;
+      if (at !== tokenEndpoint)
+        throw new SignInError(
+          `The server's token endpoint is ${at}, not ${tokenEndpoint}, which gave these tokens`
+        );
+      return store.lock(install, async () => {
+        if (await get("tokens")) return false;
+        await set("discovery", discovery);
+        const theirs = { ...client, issuer };
+        if (use === "customerRegistered") await set("client", theirs);
+        await set("tokens", {
+          ...tokens,
+          issuer,
+          expiresAt: tokens.expiresAt ?? Date.now(),
+          ...(!isHeld && use !== "customerRegistered" && { client: theirs }),
+        });
+        return true;
+      });
     },
     async tokens() {
       let saved = await get("tokens");
@@ -487,6 +557,21 @@ export function oauthProvider(options: OAuthProviderOptions): OAuthProvider {
     },
     async fetch(input, init) {
       let response = await send(input, init);
+      // A Request's or a stream's body can be sent only once.
+      const again = !(input instanceof Request) && !(init?.body instanceof ReadableStream);
+      if (response.status === 401 && again) {
+        const headers = new Headers(init?.headers);
+        const saved = await get("tokens");
+        if (saved?.client && saved.refresh_token && headers.has("authorization")) {
+          const used = headers.get("authorization") === `Bearer ${saved.access_token}`;
+          const tokens = used ? await provider.refresh().catch(() => undefined) : saved;
+          if (tokens) {
+            await response.body?.cancel();
+            headers.set("authorization", `Bearer ${tokens.access_token}`);
+            response = await send(input, { ...init, headers });
+          }
+        }
+      }
       if (response.status !== 401 && response.status !== 403) return response;
       const challenge = response.headers.get("www-authenticate");
       if (!challenge || !/^Bearer\b/i.test(challenge)) return response;
@@ -563,7 +648,7 @@ export async function revokeTokens(options: RevokeOptions): Promise<"removed" | 
     clientId = host?.clientId;
     client = host;
   } else {
-    const saved = await store.get(install, "client");
+    const saved = tokens.client ?? (await store.get(install, "client"));
     clientId = saved?.client_id;
     if (saved)
       client = {

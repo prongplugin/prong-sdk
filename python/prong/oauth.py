@@ -31,6 +31,14 @@ try:
     import anyio
     import httpx2
     from mcp.client.auth import OAuthClientProvider
+    from mcp.client.auth.utils import (
+        build_oauth_authorization_server_metadata_discovery_urls,
+        build_protected_resource_metadata_discovery_urls,
+        create_oauth_metadata_request,
+        handle_auth_metadata_response,
+        handle_protected_resource_response,
+        validate_metadata_issuer,
+    )
     from mcp.shared.auth import AuthorizationCodeResult, OAuthClientInformationFull, OAuthClientMetadata, OAuthToken
 except ImportError as e:  # pragma: no cover - only without the extra
     raise ImportError('prong.oauth needs the MCP SDK: pip install "prong[mcp]"') from e
@@ -70,7 +78,7 @@ class ClientMetadata(TypedDict, total=False):
 class OAuthClientInformation(TypedDict):
     """A client an install signs in with: its ID, its secret where it has one, and the authorization server it's
     registered with (issuer, as the SDK stamps it), with whatever else its registration said. A client is used only
-    with its issuer's authorization server; one without an issuer only if it has no secret."""
+    with its issuer's authorization server; one without an issuer only if it has no secret."""""
 
     client_id: str
     client_secret: NotRequired[str]
@@ -93,9 +101,12 @@ class OAuthTokens(TypedDict):
 
 
 class SavedTokens(OAuthTokens):
-    """An install's tokens as the store keeps them, with when the access token expires (seconds since the epoch)."""
+    """An install's tokens as the store keeps them, with when the access token expires (seconds since the epoch).
+    client is the one adopt was given with these tokens. It refreshes and revokes them, and nothing else: a new
+    sign-in, which may come back to another redirect URL than it's registered with, takes the plan's."""
 
     expires_at: NotRequired[float]
+    client: NotRequired[OAuthClientInformation]
 
 
 class DiscoveryState(TypedDict):
@@ -296,7 +307,7 @@ async def revoke_tokens(
             if found is not None:
                 client_id, client = found
         case _:
-            saved = await store.get(install, "client")
+            saved = tokens.get("client") or await store.get(install, "client")
             if saved:
                 client_id = saved["client_id"]
                 method = saved.get("token_endpoint_auth_method")
@@ -421,6 +432,55 @@ class OAuthProvider(httpx2.Auth):
         await self._set("client", dict(client))
         if self._agent is None:
             self._sdk.context.client_info = OAuthClientInformationFull.model_validate(client)
+
+    async def adopt(
+        self,
+        *,
+        token_endpoint: str,
+        client: OAuthClientInformation,
+        tokens: SavedTokens,
+        http_client: httpx2.AsyncClient | None = None,
+    ) -> bool:
+        """Gives the install a sign-in your own code made before it used Prong, so that the user needn't sign in again.
+        True when the install took it: one that has tokens keeps those, so a migration that runs twice doesn't put back
+        a refresh token since rotated. Stop refreshing the tokens yourself first, since many providers end the grant
+        when a rotated refresh token is used again.
+
+        token_endpoint is where you refresh these tokens today: they're taken only if the server's authorization server
+        still has its token endpoint there. client is the client they were issued to; its issuer isn't needed. tokens'
+        expires_at is when the access token expires, in seconds since the epoch: without it, they're refreshed at
+        their first use. Leave expires_in out: it counts from when the token was given. http_client makes the
+        discovery's requests: one of its own, with a 10-second timeout, unless given.
+
+        Raises SignInError where the tokens can't be used through Prong's plan: the server's authorization server has
+        another token endpoint, or the plan signs in with a client your agent holds and the tokens are another's. Then
+        leave the install as it is until its user signs in again.
+        """
+        held = self._use in ("agentRegistered", "hostClient")
+        if held and (self._agent is None or self._agent[0] != client["client_id"]):
+            raise SignInError("The plan signs in with another client than the one these tokens were issued to")
+        http = http_client or httpx2.AsyncClient(timeout=10)
+        try:
+            discovery = await _discover(http, self._sdk.context.server_url)
+        finally:
+            if http_client is None:
+                await http.aclose()
+        issuer = discovery["authorization_server_url"]
+        at = (discovery.get("authorization_server_metadata") or {}).get("token_endpoint") or urljoin(issuer, "/token")
+        if str(at) != token_endpoint:
+            raise SignInError(f"The server's token endpoint is {at}, not {token_endpoint}, which gave these tokens")
+        async with self._store.lock(self._install):
+            if await self._get("tokens"):
+                return False
+            await self._set("discovery", discovery)
+            kept: dict[str, Any] = {"expires_at": time.time(), **tokens, "issuer": issuer}
+            theirs = {**client, "issuer": issuer}
+            if self._use == "customerRegistered":
+                await self._set("client", theirs)
+            elif not held:
+                kept["client"] = theirs
+            await self._set("tokens", kept)
+        return True
 
     async def sign_in_scope(self) -> str | None:
         """The scope to ask for in a sign-in you start yourself: what the server last asked for, else the plan's."""
@@ -635,7 +695,7 @@ class OAuthProvider(httpx2.Auth):
             if secret and not (_same(issuer, agent.issuer) and _same(str(metadata.get("issuer", "")), agent.issuer)):
                 return None
         else:
-            client = await self._get("client")
+            client = current.get("client") or await self._get("client")
             # The client may be another authorization server's, saved by a sign-in there that didn't finish.
             if not client or not _bound(client, issuer):
                 return None
@@ -659,7 +719,8 @@ class OAuthProvider(httpx2.Auth):
             if e.reconnect:
                 await self._set("tokens", None)
             elif e.error in _CLIENT_REFUSED and self._agent is None:
-                await self.invalidate("client")
+                if "client" not in current:
+                    await self.invalidate("client")
                 await self._set("tokens", None)
             raise
         fresh: dict[str, Any] = {
@@ -683,6 +744,8 @@ class OAuthProvider(httpx2.Auth):
         issuer = current.get("issuer") or discovery.get("authorization_server_url")
         if issuer:
             fresh["issuer"] = issuer
+        if "client" in current:
+            fresh["client"] = current["client"]
         saved = _saving(fresh)
         await self._set("tokens", saved)
         return saved
@@ -710,6 +773,36 @@ class _Storage:
 _CLIENT_REFUSED = {"invalid_client", "unauthorized_client"}
 
 
+async def _discover(http: httpx2.AsyncClient, server_url: str) -> DiscoveryState:
+    """Finds a server's authorization server and what both say of themselves, as the SDK does at a sign-in."""
+    resource = None
+    for url in build_protected_resource_metadata_discovery_urls(None, server_url):
+        response = await http.send(create_oauth_metadata_request(url))
+        if response.is_server_error:
+            response.raise_for_status()
+        resource = await handle_protected_resource_response(response)
+        if resource is not None:
+            break
+    named = str(resource.authorization_servers[0]) if resource and resource.authorization_servers else None
+    origin = urlparse(server_url)
+    at = named or f"{origin.scheme}://{origin.netloc}"
+    metadata = None
+    for url in build_oauth_authorization_server_metadata_discovery_urls(named, server_url):
+        response = await http.send(create_oauth_metadata_request(url))
+        if response.is_server_error:
+            response.raise_for_status()
+        _, metadata = await handle_auth_metadata_response(response)
+        if metadata is not None:
+            validate_metadata_issuer(metadata, at)
+            break
+    out: DiscoveryState = {"authorization_server_url": at}
+    if metadata is not None:
+        out["authorization_server_metadata"] = metadata.model_dump(mode="json", exclude_none=True)
+    if resource is not None:
+        out["resource_metadata"] = resource.model_dump(mode="json", exclude_none=True)
+    return out
+
+
 def _client_refused(response: httpx2.Response) -> bool:
     if response.status_code not in (400, 401):
         return False
@@ -728,7 +821,7 @@ def _due(tokens: Mapping[str, Any], early: float) -> bool:
 def _unsaved(saved: Mapping[str, Any] | None) -> OAuthTokens | None:
     if not saved:
         return None
-    return {k: v for k, v in saved.items() if k != "expires_at"}  # type: ignore[return-value]
+    return {k: v for k, v in saved.items() if k not in ("expires_at", "client")}  # type: ignore[return-value]
 
 
 def _saving(tokens: dict[str, Any]) -> dict[str, Any]:

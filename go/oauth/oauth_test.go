@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -440,5 +441,74 @@ func TestCustomersClientSecretGoesOnlyToItsIssuer(t *testing.T) {
 		if tc.ok && err != nil || !tc.ok && (!errors.As(err, &refused) || len(as.forms) != 0) {
 			t.Errorf("registered with %s: %v, %d token requests", tc.issuer, err, len(as.forms))
 		}
+	}
+}
+
+func TestAdopt(t *testing.T) {
+	as := &authorizationServer{refreshToken: "theirs"}
+	store := &oauth.MemoryStore{}
+	h := signedIn(t, as, store, 0)
+	mine := oauth.Adoption{ServerURL: serverURL, Client: oauth.Client{ID: "before"},
+		Tokens: oauth.Tokens{AccessToken: "old", RefreshToken: "theirs"}}
+	mine.TokenEndpoint = "https://as.example/token"
+
+	// A client and tokens go to no other endpoint than the one they were used at before.
+	moved := mine
+	moved.TokenEndpoint = "https://old.example/token"
+	var refused *oauth.SignInError
+	if took, err := h.Adopt(t.Context(), moved); took || !errors.As(err, &refused) {
+		t.Errorf("another token endpoint's: %v, %v", took, err)
+	}
+	if took, err := h.Adopt(t.Context(), mine); !took || err != nil {
+		t.Fatalf("Adopt = %v, %v", took, err)
+	}
+	if got := accessToken(t, h); got != "access-1" {
+		t.Errorf("access token %q", got)
+	}
+	// Run again, it doesn't put back the refresh token since rotated.
+	if took, err := h.Adopt(t.Context(), mine); took || err != nil {
+		t.Errorf("again: %v, %v", took, err)
+	}
+	if got := accessToken(t, h); got != "access-1" {
+		t.Errorf("access token after adopting again %q", got)
+	}
+	// A new sign-in comes back to a redirect URL the old client may not have, so it takes the plan's. The old one still
+	// refreshes its own tokens if the user abandons that, until they finish one.
+	dcr := &plan.SignIn{Use: plugin.RegistrationDCR}
+	abandon := func(o *oauth.Options) {
+		o.Redirect = func(context.Context, oauth.Authorization) (*oauth.Callback, error) { return nil, nil }
+	}
+	if _, _, err := signIn(t, as, store, "install", dcr, abandon); !errors.Is(err, oauth.ErrSignInStarted) {
+		t.Fatal(err)
+	}
+	if _, err := h.Refresh(t.Context()); err != nil {
+		t.Errorf("after an abandoned sign-in: %v", err)
+	}
+	h, _, err := signIn(t, as, store, "install", dcr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.Refresh(t.Context()); err != nil {
+		t.Error(err)
+	}
+	var clients []string
+	for _, f := range as.forms {
+		clients = append(clients, f.Get("client_id"))
+	}
+	if want := []string{"before", "before", "registered-1", "registered-1"}; !slices.Equal(clients, want) {
+		t.Errorf("the token endpoint saw clients %q, want %q", clients, want)
+	}
+
+	// Tokens another client was given can't be refreshed with the agent's own.
+	held, err := oauth.NewHandler(oauth.Options{Store: store, Install: "held", RedirectURL: "https://agent.example/callback",
+		SignIn:       &plan.SignIn{Use: plugin.RegistrationAgentRegistered, ClientID: "mine"},
+		AgentClients: func(string) *oauth.AgentClient { return &oauth.AgentClient{Issuer: "https://as.example"} },
+		Redirect:     func(context.Context, oauth.Authorization) (*oauth.Callback, error) { return nil, nil },
+		HTTPClient:   as.client()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if took, err := held.Adopt(t.Context(), mine); took || !errors.As(err, &refused) {
+		t.Errorf("another client's tokens: %v, %v", took, err)
 	}
 }
