@@ -1,6 +1,6 @@
 {
   "name": "@prong/client",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Prong's client for agent developers: search Prong's directory of agent plugins, get install plans, keep installs current and report how they went.",
   "license": "MIT",
   "homepage": "https://prong.com/docs/",
