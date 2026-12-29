@@ -1,0 +1,12 @@
+[install]
+# Exact versions only, so package.json says what runs.
+exact = true
+# No install scripts: nothing here needs one, and they are how a compromised package runs code on install. Bun would
+# otherwise run them for its built-in list of trusted packages.
+ignoreScripts = true
+# Three days, the same as Renovate's minimumReleaseAge.
+minimumReleaseAge = 259200
+
+[run]
+# Run the tools' `#!/usr/bin/env node` scripts on Bun, even on a machine that has Node.
+bun = true

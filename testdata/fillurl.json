@@ -1,0 +1,147 @@
+{
+  "plan": {
+    "inputs": {
+      "region": { "type": "string", "required": true, "choices": ["us", "eu"], "goesTo": ["url"] },
+      "url": {
+        "type": "string",
+        "required": true,
+        "pattern": "https://[^/]+/mcp",
+        "goesTo": ["url"]
+      },
+      "base": { "type": "string", "required": true, "goesTo": ["url"] },
+      "account": {
+        "type": "string",
+        "required": true,
+        "pattern": "(?s-m:.*\\Ahttps://(?:(?:)|[\\-\\.0-9a-z]+\\.)snowflakecomputing\\.com(/|$).*)",
+        "goesTo": ["url"]
+      },
+      "tenant": {
+        "type": "string",
+        "required": true,
+        "pattern": "\\A\\Qeu.\\E[\\x{61}-z]+\\z",
+        "goesTo": ["url"]
+      },
+      "page": { "type": "number", "default": 2, "goesTo": ["url"] },
+      "all": { "type": "boolean", "default": false, "goesTo": ["url"] }
+    },
+    "servers": {
+      "acme": {
+        "remote": {
+          "type": "streamable-http",
+          "url": "https://mcp.${input.region}.acme.example/mcp",
+          "domains": ["acme.example"]
+        }
+      },
+      "whole": {
+        "remote": { "type": "streamable-http", "url": "${input.url}", "domains": ["acme.example"] }
+      },
+      "bare": {
+        "remote": { "type": "streamable-http", "url": "${input.base}", "domains": ["acme.example"] }
+      },
+      "snowflake": {
+        "remote": {
+          "type": "streamable-http",
+          "url": "${input.account}",
+          "domains": ["snowflakecomputing.com"]
+        }
+      },
+      "tenant": {
+        "remote": {
+          "type": "streamable-http",
+          "url": "https://${input.tenant}.acme.example/mcp",
+          "domains": ["acme.example"]
+        }
+      },
+      "page": {
+        "remote": {
+          "type": "streamable-http",
+          "url": "https://mcp.acme.example/mcp?page=${input.page}&all=${input.all}"
+        }
+      }
+    }
+  },
+  "cases": [
+    { "server": "acme", "values": { "region": "eu" }, "url": "https://mcp.eu.acme.example/mcp" },
+    {
+      "server": "acme",
+      "values": { "region": "evil.example/x?" },
+      "error": "isn't one of its choices"
+    },
+    { "server": "acme", "values": {}, "error": "region has no value" },
+    { "server": "acme", "values": { "region": "" }, "error": "region has no value" },
+    {
+      "server": "whole",
+      "values": { "url": "https://eu.acme.example/mcp" },
+      "url": "https://eu.acme.example/mcp"
+    },
+    {
+      "server": "whole",
+      "values": { "url": "https://EU.Acme.Example:8443/mcp" },
+      "url": "https://EU.Acme.Example:8443/mcp"
+    },
+    {
+      "server": "whole",
+      "values": { "url": "https://acme.example.evil/mcp" },
+      "error": "on none of acme.example"
+    },
+    {
+      "server": "whole",
+      "values": { "url": "https://evilacme.example/mcp" },
+      "error": "on none of acme.example"
+    },
+    {
+      "server": "whole",
+      "values": { "url": "https://eu.acme.example/other" },
+      "error": "doesn't match its pattern"
+    },
+    {
+      "server": "whole",
+      "values": { "url": "https://eu.acme.example/mcp/x" },
+      "error": "doesn't match its pattern"
+    },
+    {
+      "server": "whole",
+      "values": { "url": "https://me@eu.acme.example/mcp" },
+      "error": "isn't an https URL"
+    },
+    {
+      "server": "whole",
+      "values": { "url": "https://evil.example\\@eu.acme.example/mcp" },
+      "error": "isn't an https URL"
+    },
+    {
+      "server": "whole",
+      "values": { "url": "https://eu.acme.exa\nmple/mcp" },
+      "error": "isn't an https URL"
+    },
+    {
+      "server": "bare",
+      "values": { "base": "http://eu.acme.example/mcp" },
+      "error": "isn't an https URL"
+    },
+    {
+      "server": "bare",
+      "values": { "base": "https://eu.acme.example./mcp" },
+      "url": "https://eu.acme.example./mcp"
+    },
+    {
+      "server": "snowflake",
+      "values": { "account": "https://acme.snowflakecomputing.com/mcp" },
+      "url": "https://acme.snowflakecomputing.com/mcp"
+    },
+    {
+      "server": "snowflake",
+      "values": { "account": "https://acme.snowflakecomputing.com.evil/mcp" },
+      "error": "doesn't match its pattern"
+    },
+    {
+      "server": "tenant",
+      "values": { "tenant": "eu.west" },
+      "url": "https://eu.west.acme.example/mcp"
+    },
+    { "server": "tenant", "values": { "tenant": "euxwest" }, "error": "doesn't match its pattern" },
+    { "server": "tenant", "values": { "tenant": "eu.West" }, "error": "doesn't match its pattern" },
+    { "server": "other", "values": {}, "error": "no server other" },
+    { "server": "page", "values": {}, "url": "https://mcp.acme.example/mcp?page=2&all=false" }
+  ]
+}

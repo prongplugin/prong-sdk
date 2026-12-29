@@ -1,0 +1,239 @@
+name: Release
+run-name: Release ${{ inputs.client }} ${{ inputs.version }}
+# Run by hand on main, it releases one client: typescript to npm, python to PyPI, go to the Go module proxy. Each
+# publishing job waits for an approval in the "release" environment, and the release is then tagged <client>/v<version>.
+on:
+  workflow_dispatch:
+    inputs:
+      client:
+        description: The client to release
+        type: choice
+        required: true
+        options:
+          - typescript
+          - python
+          - go
+      version:
+        description: Its version, such as 0.1.0, as in package.json or pyproject.toml
+        type: string
+        required: true
+concurrency:
+  cancel-in-progress: false
+  group: ${{ github.workflow }}-${{ inputs.client }}
+permissions:
+  contents: read
+jobs:
+  check:
+    name: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      CLIENT: ${{ inputs.client }}
+      VERSION: ${{ inputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check the branch and the version
+        run: |
+          fail() { echo "::error::$1"; exit 1; }
+          [ "$GITHUB_REF" = refs/heads/main ] || fail "releases are made from main, not $GITHUB_REF"
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "$VERSION isn't a version such as 0.1.0"
+          case "$CLIENT" in
+            typescript) have=$(jq -r .version typescript/package.json) ;;
+            python) have=$(python3 -c 'import tomllib; print(tomllib.load(open("python/pyproject.toml", "rb"))["project"]["version"])') ;;
+            go) have=$VERSION ;;
+          esac
+          [ "$have" = "$VERSION" ] || fail "the $CLIENT client on main is $have, not $VERSION"
+          if git ls-remote --exit-code origin "refs/tags/$CLIENT/v$VERSION"; then
+            fail "$CLIENT/v$VERSION is already released"
+          fi
+
+  npm-build:
+    name: npm-build
+    needs: check
+    if: inputs.client == 'typescript'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      # renovate: datasource=npm depName=bun
+      BUN_VERSION: 1.4.5
+      # renovate: datasource=node-version depName=node
+      NODE_VERSION: 26.15.0
+    defaults:
+      run:
+        working-directory: typescript
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+          no-cache: true
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          package-manager-cache: false
+      - run: bun install --frozen-lockfile
+      - run: bun run check
+      - run: bun test
+      - run: bun run build
+      - run: npm pack
+      # As a TypeScript app with a bundler takes it, and as Node.js does: neither sees what bun test does.
+      - name: Use the package
+        run: |
+          tsc=$PWD/node_modules/.bin/tsc
+          dir=$(mktemp -d)
+          mkdir -p "$dir/node_modules/@prong/client"
+          tar xzf ./*.tgz --strip-components=1 -C "$dir/node_modules/@prong/client"
+          cd "$dir"
+          echo '{"type":"module"}' > package.json
+          echo 'import { Client } from "@prong/client"; if (typeof Client !== "function") throw new Error("no Client");' > use.ts
+          "$tsc" --noEmit --strict --exactOptionalPropertyTypes --lib es2022,dom --module esnext --moduleResolution bundler use.ts
+          node use.ts
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: npm-package
+          path: typescript/*.tgz
+          if-no-files-found: error
+
+  # Apart from the build, so nothing the build installs runs with the job's OIDC token.
+  npm:
+    name: npm
+    needs: npm-build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: release
+      url: https://www.npmjs.com/package/@prong/client
+    permissions:
+      contents: read
+      # npm's trusted publishing, which adds the provenance.
+      id-token: write
+    env:
+      # renovate: datasource=node-version depName=node
+      NODE_VERSION: 26.15.0
+    steps:
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          package-manager-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: npm-package
+          path: package/
+      - run: npm publish ./package/*.tgz --access public
+
+  pypi-build:
+    name: pypi-build
+    needs: check
+    if: inputs.client == 'python'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      # renovate: datasource=python-version depName=python
+      PYTHON_VERSION: 3.13.18
+      # renovate: datasource=pypi depName=build
+      BUILD_VERSION: 1.6.1
+      # renovate: datasource=pypi depName=mcp
+      MCP_PYTHON_VERSION: 2.3.0
+      # renovate: datasource=pypi depName=cryptography
+      CRYPTOGRAPHY_VERSION: 51.0.1
+    defaults:
+      run:
+        working-directory: python
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - run: |
+          python -m pip install --quiet "build==${BUILD_VERSION}" "mcp==${MCP_PYTHON_VERSION}" "cryptography==${CRYPTOGRAPHY_VERSION}"
+          python -m unittest discover -s tests
+          python -m build
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: python-dist
+          path: python/dist/
+          if-no-files-found: error
+
+  # Apart from the build, so nothing the build installs runs with the job's OIDC token.
+  pypi:
+    name: pypi
+    needs: pypi-build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: release
+      url: https://pypi.org/project/prong/
+    permissions:
+      contents: read
+      # PyPI's trusted publishing.
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: python-dist
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+
+  go-test:
+    name: go-test
+    needs: check
+    if: inputs.client == 'go'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: go
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go/go.mod
+          cache: false
+      - run: go test ./...
+
+  # A Go module's tag is its release, so this one needs the approval.
+  go:
+    name: go
+    needs: go-test
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: release
+      url: https://pkg.go.dev/github.com/prongplugin/prong-sdk/go
+    permissions:
+      contents: write
+    steps:
+      - &tag
+        name: Tag the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.client }}/v${{ inputs.version }}
+        # A rerun finds the tag its first attempt made.
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$TAG" -f sha="$GITHUB_SHA" --silent ||
+            [ "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq .object.sha)" = "$GITHUB_SHA" ]
+      # So the proxy, and pkg.go.dev after it, have the version now rather than when somebody first asks.
+      - name: Fetch the version through the module proxy
+        env:
+          MODULE: github.com/${{ github.repository }}/go
+          VERSION: ${{ inputs.version }}
+        run: curl -fsS --retry 5 --retry-all-errors "https://proxy.golang.org/$MODULE/@v/v$VERSION.info"
+
+  tag:
+    name: tag
+    needs: [npm, pypi]
+    if: ${{ !cancelled() && (needs.npm.result == 'success' || needs.pypi.result == 'success') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - *tag

@@ -1,0 +1,1997 @@
+{
+  "shapes": [
+    {
+      "args": {
+        "lines": [
+          {
+            "sku": "A1",
+            "qty": 2
+          }
+        ],
+        "customer": "c_9",
+        "jane@acme.com": 1
+      },
+      "schema": {
+        "type": "object",
+        "properties": {
+          "customer": {
+            "type": "string"
+          },
+          "lines": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/line"
+            }
+          }
+        },
+        "$defs": {
+          "line": {
+            "type": "object",
+            "properties": {
+              "sku": {
+                "type": "string"
+              },
+              "qty": {
+                "type": "integer"
+              }
+            }
+          }
+        }
+      },
+      "shape": "{customer:string,lines:array(1)<{qty:integer,sku:string}>,+1}"
+    },
+    {
+      "args": {
+        "lines": [
+          {
+            "sku": "A1",
+            "qty": 2
+          }
+        ],
+        "customer": "c_9",
+        "jane@acme.com": 1
+      },
+      "shape": "{+3}"
+    },
+    {
+      "args": {
+        "a": [1, "x"],
+        "b": "",
+        "c": []
+      },
+      "schema": {
+        "properties": {
+          "a": {},
+          "b": {},
+          "c": {}
+        }
+      },
+      "shape": "{a:array(2-9)<mixed>,b:string(0),c:array(0)}"
+    },
+    {
+      "args": {
+        "a": {
+          "a": {
+            "a": {
+              "a": {
+                "a": 1
+              }
+            }
+          }
+        }
+      },
+      "schema": {
+        "properties": {
+          "a": {
+            "properties": {
+              "a": {
+                "properties": {
+                  "a": {
+                    "properties": {
+                      "a": {}
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "shape": "{a:{a:{a:{a:...}}}}"
+    },
+    {
+      "args": {
+        "n": 1.5,
+        "i": 2,
+        "f": 2.0,
+        "e": 1e2,
+        "t": true,
+        "z": null,
+        "s": "x"
+      },
+      "schema": {
+        "properties": {
+          "n": {},
+          "i": {},
+          "f": {},
+          "e": {},
+          "t": {},
+          "z": {},
+          "s": {}
+        }
+      },
+      "shape": "{e:integer,f:integer,i:integer,n:number,s:string,t:boolean,z:null}"
+    },
+    {
+      "args": {
+        "a123456": 1,
+        "a12345": 2,
+        "a-b_c": 3,
+        "1a": 4,
+        "a b": 5,
+        "": 6
+      },
+      "schema": {
+        "properties": {
+          "a123456": {},
+          "a12345": {},
+          "a-b_c": {},
+          "1a": {},
+          "a b": {},
+          "": {}
+        }
+      },
+      "shape": "{a-b_c:integer,a12345:integer,+4}"
+    },
+    {
+      "args": {
+        "x": 1,
+        "y": 2,
+        "z": 3
+      },
+      "schema": {
+        "allOf": [
+          {
+            "properties": {
+              "x": {}
+            }
+          }
+        ],
+        "anyOf": [
+          {
+            "$ref": "#/$defs/y"
+          }
+        ],
+        "oneOf": [
+          {
+            "properties": {
+              "q": {}
+            }
+          }
+        ],
+        "$defs": {
+          "y": {
+            "properties": {
+              "y": {}
+            }
+          }
+        }
+      },
+      "shape": "{x:integer,y:integer,+1}"
+    },
+    {
+      "args": {
+        "one": [1],
+        "nine": [1, 2, 3, 4, 5, 6, 7, 8, 9],
+        "ten": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+        "many": [
+          1.5, 1, 1.5, 1, 1.5, 1, 1.5, 1, 1.5, 1, 1.5, 1, 1.5, 1, 1.5, 1, 1.5, 1, 1.5, 1, 1.5, 1,
+          1.5, 1, 1.5, 1, 1.5, 1, 1.5, 1, 1.5, 1, 1.5, 1, 1.5, 1, 1.5, 1, 1.5, 1, 1.5, 1, 1.5, 1,
+          1.5, 1, 1.5, 1, 1.5, 1, 1.5, 1, 1.5, 1, 1.5, 1, 1.5, 1, 1.5, 1, 1.5, 1, 1.5, 1, 1.5, 1,
+          1.5, 1, 1.5, 1, 1.5, 1, 1.5, 1, 1.5, 1, 1.5, 1, 1.5, 1, 1.5, 1, 1.5, 1, 1.5, 1, 1.5, 1,
+          1.5, 1, 1.5, 1, 1.5, 1, 1.5, 1, 1.5, 1, 1.5, 1
+        ]
+      },
+      "schema": {
+        "properties": {
+          "one": {},
+          "nine": {},
+          "ten": {},
+          "many": {}
+        }
+      },
+      "shape": "{many:array(100+)<mixed>,nine:array(2-9)<integer>,one:array(1)<integer>,ten:array(10-99)<integer>}"
+    },
+    {
+      "args": [
+        {
+          "a": 1
+        },
+        {
+          "a": 2,
+          "b": 3
+        }
+      ],
+      "schema": {
+        "items": {
+          "properties": {
+            "a": {}
+          }
+        }
+      },
+      "shape": "array(2-9)<mixed>"
+    },
+    {
+      "args": "a string",
+      "schema": {},
+      "shape": "string"
+    },
+    {
+      "args": {
+        "r": {
+          "s": "x"
+        }
+      },
+      "schema": {
+        "properties": {
+          "r": {
+            "$ref": "#/$defs/a~1b"
+          }
+        },
+        "$defs": {
+          "a/b": {
+            "properties": {
+              "s": {}
+            }
+          }
+        }
+      },
+      "shape": "{r:{s:string}}"
+    },
+    {
+      "args": {
+        "r": {
+          "s": "x"
+        }
+      },
+      "schema": {
+        "properties": {
+          "r": {
+            "$ref": "#/$defs/loop"
+          }
+        },
+        "$defs": {
+          "loop": {
+            "$ref": "#/$defs/loop"
+          }
+        }
+      },
+      "shape": "{r:{+1}}"
+    },
+    {
+      "args": {
+        "r": {
+          "s": "x"
+        }
+      },
+      "schema": {
+        "properties": {
+          "r": {
+            "$ref": "https://example.com/schema"
+          }
+        }
+      },
+      "shape": "{r:{+1}}"
+    }
+  ],
+  "mismatches": [
+    {
+      "args": {
+        "lines": [
+          {
+            "qty": "2"
+          },
+          {
+            "qty": 0
+          }
+        ],
+        "status": "paid",
+        "items": []
+      },
+      "schema": {
+        "type": "object",
+        "required": ["customer", "lines"],
+        "additionalProperties": false,
+        "properties": {
+          "customer": {
+            "type": "string"
+          },
+          "status": {
+            "enum": ["draft", "sent"]
+          },
+          "lines": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "properties": {
+                "qty": {
+                  "type": "integer",
+                  "minimum": 1
+                }
+              }
+            }
+          }
+        }
+      },
+      "mismatch": [
+        "additional:/",
+        "enum:/status",
+        "minimum:/lines/[]/qty",
+        "required:/customer",
+        "type:/lines/[]/qty"
+      ]
+    },
+    {
+      "args": {
+        "customer": "c",
+        "lines": [
+          {
+            "qty": 1
+          }
+        ]
+      },
+      "schema": {
+        "type": "object",
+        "required": ["customer", "lines"],
+        "properties": {
+          "customer": {
+            "type": "string"
+          }
+        }
+      },
+      "mismatch": []
+    },
+    {
+      "args": {
+        "b": "x",
+        "a": [1, 2]
+      },
+      "schema": {
+        "enum": [
+          {
+            "a": [1, 2],
+            "b": "x"
+          }
+        ]
+      },
+      "mismatch": []
+    },
+    {
+      "args": {
+        "b": "x",
+        "a": [2, 1]
+      },
+      "schema": {
+        "enum": [
+          {
+            "a": [1, 2],
+            "b": "x"
+          }
+        ]
+      },
+      "mismatch": ["enum:/"]
+    },
+    {
+      "args": {
+        "t": true,
+        "o": 1,
+        "c": "x",
+        "n": null
+      },
+      "schema": {
+        "properties": {
+          "t": {
+            "enum": [1]
+          },
+          "o": {
+            "enum": [true]
+          },
+          "c": {
+            "const": "y"
+          },
+          "n": {
+            "const": null
+          }
+        }
+      },
+      "mismatch": ["enum:/c", "enum:/o", "enum:/t"]
+    },
+    {
+      "args": {
+        "s": "héllo",
+        "l": "ab",
+        "a": [1, 2, 3],
+        "b": [],
+        "f": 2.0,
+        "g": 1.5,
+        "h": 5,
+        "i": 5
+      },
+      "schema": {
+        "properties": {
+          "s": {
+            "maxLength": 4
+          },
+          "l": {
+            "minLength": 3
+          },
+          "a": {
+            "maxItems": 2
+          },
+          "b": {
+            "minItems": 1
+          },
+          "f": {
+            "type": "integer"
+          },
+          "g": {
+            "type": "integer"
+          },
+          "h": {
+            "exclusiveMaximum": 5
+          },
+          "i": {
+            "exclusiveMinimum": 5,
+            "maximum": 4
+          }
+        }
+      },
+      "mismatch": [
+        "maxItems:/a",
+        "maxLength:/s",
+        "maximum:/h",
+        "maximum:/i",
+        "minItems:/b",
+        "minLength:/l",
+        "minimum:/i",
+        "type:/g"
+      ]
+    },
+    {
+      "args": {
+        "v": null,
+        "w": 3
+      },
+      "schema": {
+        "properties": {
+          "v": {
+            "type": ["string", "null"]
+          },
+          "w": {
+            "type": ["string", "boolean"]
+          }
+        }
+      },
+      "mismatch": ["type:/w"]
+    },
+    {
+      "args": "x",
+      "schema": {
+        "anyOf": [
+          {
+            "type": "integer"
+          },
+          {
+            "type": "boolean"
+          }
+        ]
+      },
+      "mismatch": ["anyOf:/"]
+    },
+    {
+      "args": "x",
+      "schema": {
+        "oneOf": [
+          {
+            "type": "integer"
+          },
+          {
+            "type": "string"
+          }
+        ]
+      },
+      "mismatch": []
+    },
+    {
+      "args": {},
+      "schema": {
+        "required": ["customer", "jane@acme.com", "x"],
+        "properties": {
+          "customer": {}
+        },
+        "allOf": [
+          {
+            "properties": {
+              "x": {}
+            }
+          }
+        ]
+      },
+      "mismatch": ["required:/", "required:/customer", "required:/x"]
+    },
+    {
+      "args": {
+        "x_1": 1,
+        "y": 2,
+        "Jane Doe": 3
+      },
+      "schema": {
+        "additionalProperties": false,
+        "patternProperties": {
+          "^x_\\d$": {}
+        }
+      },
+      "mismatch": ["additional:/"]
+    },
+    {
+      "args": {
+        "y": 2
+      },
+      "schema": {
+        "additionalProperties": false,
+        "patternProperties": {
+          "[": {}
+        }
+      },
+      "mismatch": []
+    },
+    {
+      "args": {
+        "a": "1",
+        "b": "1",
+        "c": "1",
+        "d": "1",
+        "e": "1",
+        "f": "1",
+        "g": "1",
+        "h": "1",
+        "i": "1",
+        "j": "1"
+      },
+      "schema": {
+        "properties": {
+          "a": {
+            "type": "integer"
+          },
+          "b": {
+            "type": "integer"
+          },
+          "c": {
+            "type": "integer"
+          },
+          "d": {
+            "type": "integer"
+          },
+          "e": {
+            "type": "integer"
+          },
+          "f": {
+            "type": "integer"
+          },
+          "g": {
+            "type": "integer"
+          },
+          "h": {
+            "type": "integer"
+          },
+          "i": {
+            "type": "integer"
+          },
+          "j": {
+            "type": "integer"
+          }
+        }
+      },
+      "mismatch": [
+        "type:/a",
+        "type:/b",
+        "type:/c",
+        "type:/d",
+        "type:/e",
+        "type:/f",
+        "type:/g",
+        "type:/h"
+      ]
+    },
+    {
+      "args": {
+        "r": {
+          "s": 1
+        }
+      },
+      "schema": {
+        "properties": {
+          "r": {
+            "$ref": "#/$defs/r"
+          }
+        },
+        "$defs": {
+          "r": {
+            "properties": {
+              "s": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      },
+      "mismatch": ["type:/r/s"]
+    },
+    {
+      "args": {
+        "jane@acme.com": 1
+      },
+      "schema": {
+        "properties": {
+          "jane@acme.com": {
+            "type": "string"
+          }
+        }
+      },
+      "mismatch": []
+    },
+    {
+      "args": {
+        "n": 3
+      },
+      "schema": {
+        "properties": {
+          "n": {
+            "type": "integer",
+            "minimum": 4,
+            "maximum": 2
+          }
+        }
+      },
+      "mismatch": ["maximum:/n", "minimum:/n"]
+    },
+    {
+      "args": {
+        "u": "x"
+      },
+      "schema": {
+        "properties": {
+          "u": {
+            "type": "uuid"
+          }
+        }
+      },
+      "mismatch": []
+    },
+    {
+      "args": {
+        "a": 1
+      },
+      "schema": true,
+      "mismatch": []
+    }
+  ],
+  "names": [
+    {
+      "schema": {
+        "type": "object",
+        "properties": {
+          "customer": {
+            "type": "string"
+          },
+          "lines": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/line"
+            }
+          }
+        },
+        "$defs": {
+          "line": {
+            "type": "object",
+            "properties": {
+              "sku": {
+                "type": "string"
+              },
+              "qty": {
+                "type": "integer"
+              }
+            }
+          }
+        }
+      },
+      "names": ["customer", "lines", "qty", "sku"]
+    },
+    {
+      "schema": {
+        "properties": {
+          "a": {
+            "items": {
+              "properties": {
+                "b": {}
+              }
+            }
+          },
+          "jane@acme.com": {},
+          "c123456": {}
+        },
+        "anyOf": [
+          {
+            "properties": {
+              "d": {}
+            }
+          }
+        ]
+      },
+      "names": ["a", "b", "d"]
+    }
+  ],
+  "values": [
+    {
+      "args": {
+        "notes": "  Jane Doe  ",
+        "tag": "vip",
+        "x": "a",
+        "same": "vip",
+        "n": 42,
+        "list": ["jane@acme.com", "ab"]
+      },
+      "names": ["notes", "tag", "list"],
+      "values": ["jane@acme.com", "Jane Doe", "same", "vip", "ab"]
+    },
+    {
+      "args": {
+        "headers": {
+          "PrivateMedicalCondition": "positive"
+        }
+      },
+      "names": ["headers"],
+      "values": ["PrivateMedicalCondition", "positive"]
+    },
+    {
+      "args": {
+        "many": [
+          0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+          0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+          0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+          0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+        ]
+      },
+      "values": null
+    },
+    {
+      "args": {
+        "many": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          "ok"
+        ]
+      },
+      "values": ["many", "ok"]
+    },
+    {
+      "args": {
+        "a": {
+          "b": {
+            "c": {
+              "d": {
+                "e": {
+                  "f": {
+                    "g": {
+                      "h": "deep"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "values": ["deep"]
+    },
+    {
+      "args": {
+        "a": {
+          "b": {
+            "c": {
+              "d": {
+                "e": {
+                  "f": {
+                    "g": {
+                      "h": {
+                        "i": "deeper"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "values": null
+    },
+    {
+      "args": {
+        "bc": 1,
+        "ab": 2,
+        "cd": "xy",
+        "éé": 3
+      },
+      "values": ["bc", "ab", "cd", "xy", "éé"]
+    }
+  ],
+  "messages": [
+    {
+      "message": "Invalid value 'jane@acme.com' for 'email': at most 50 characters",
+      "names": ["email"],
+      "values": [],
+      "clean": "Invalid value \"...\" for \"email\": at most # characters"
+    },
+    {
+      "message": "No contact named \"Jane Doe\" (id c_8f2c41) in acme.com, ask @jane",
+      "names": [],
+      "values": [],
+      "clean": "No contact named \"...\" (id #) in <url>, ask <handle>"
+    },
+    {
+      "message": "Can't parse `2026-12-15`: write to support@acme.com or see https://acme.com/help",
+      "names": [],
+      "values": [],
+      "clean": "Can't parse \"...\": write to <email> or see <url>"
+    },
+    {
+      "message": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+      "names": [],
+      "values": [],
+      "clean": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx…"
+    },
+    {
+      "message": "Invalid notes: Patient reports chest pain after the visit and asks to move the appointment Patient reports chest pain after the visit and asks to move the appointment Patient reports chest pain after the visit and asks to move the appointment Patient reports chest pain after the visit and asks to move the appointment Patient reports chest pain after the visit and asks to move the appointment Patient reports chest pain after the visit and asks to move the appointment Patient reports chest pain after the visit and asks to move the appointment Patient reports chest pain after the visit and asks to move the appointment Patient reports chest pain after the visit and asks to move the appointment Patient reports chest pain after the visit and asks to move the appointment ",
+      "names": [],
+      "values": [
+        "Patient reports chest pain after the visit and asks to move the appointment Patient reports chest pain after the visit and asks to move the appointment Patient reports chest pain after the visit and asks to move the appointment Patient reports chest pain after the visit and asks to move the appointment Patient reports chest pain after the visit and asks to move the appointment Patient reports chest pain after the visit and asks to move the appointment Patient reports chest pain after the visit and asks to move the appointment Patient reports chest pain after the visit and asks to move the appointment Patient reports chest pain after the visit and asks to move the appointment Patient reports chest pain after the visit and asks to move the appointment ",
+        "vip"
+      ],
+      "clean": "Invalid notes: \"...\""
+    },
+    {
+      "message": "Invalid notes: Patient reports chest pain after the visit and asks to move the appointment Patient reports chest pain after the visit and asks to move the appointmen",
+      "names": [],
+      "values": [
+        "Patient reports chest pain after the visit and asks to move the appointment Patient reports chest pain after the visit and asks to move the appointment Patient reports chest pain after the visit and asks to move the appointment Patient reports chest pain after the visit and asks to move the appointment Patient reports chest pain after the visit and asks to move the appointment Patient reports chest pain after the visit and asks to move the appointment Patient reports chest pain after the visit and asks to move the appointment Patient reports chest pain after the visit and asks to move the appointment Patient reports chest pain after the visit and asks to move the appointment Patient reports chest pain after the visit and asks to move the appointment ",
+        "vip"
+      ],
+      "clean": "Invalid notes: \"...\""
+    },
+    {
+      "message": "Invalid notes: visit and asks to move the appointment Patient reports chest pain after the visit a",
+      "names": [],
+      "values": [
+        "Patient reports chest pain after the visit and asks to move the appointment Patient reports chest pain after the visit and asks to move the appointment Patient reports chest pain after the visit and asks to move the appointment Patient reports chest pain after the visit and asks to move the appointment Patient reports chest pain after the visit and asks to move the appointment Patient reports chest pain after the visit and asks to move the appointment Patient reports chest pain after the visit and asks to move the appointment Patient reports chest pain after the visit and asks to move the appointment Patient reports chest pain after the visit and asks to move the appointment Patient reports chest pain after the visit and asks to move the appointment ",
+        "vip"
+      ],
+      "clean": "Invalid notes: \"...\""
+    },
+    {
+      "message": "İŞLEM İÇİN İZİN: Patient reports chest pain after the visit and asks to move ",
+      "names": [],
+      "values": [
+        "Patient reports chest pain after the visit and asks to move the appointment Patient reports chest pain after the visit and asks to move the appointment Patient reports chest pain after the visit and asks to move the appointment Patient reports chest pain after the visit and asks to move the appointment Patient reports chest pain after the visit and asks to move the appointment Patient reports chest pain after the visit and asks to move the appointment Patient reports chest pain after the visit and asks to move the appointment Patient reports chest pain after the visit and asks to move the appointment Patient reports chest pain after the visit and asks to move the appointment Patient reports chest pain after the visit and asks to move the appointment ",
+        "vip"
+      ],
+      "clean": "İŞLEM İÇİN İZİN: \"...\""
+    },
+    {
+      "message": "Invalid header PrivateMedicalCondition in headers",
+      "names": [],
+      "values": ["PrivateMedicalCondition", "positive"],
+      "clean": "Invalid header \"...\" in headers"
+    },
+    {
+      "message": "JANE DOE isn't in the list, and neither is jane doe",
+      "names": [],
+      "values": ["Jane Doe"],
+      "clean": "\"...\" isn't in the list, and neither is \"...\""
+    },
+    {
+      "message": "ab is not abc, and ab-ab is not xab",
+      "names": [],
+      "values": ["ab"],
+      "clean": "\"...\" is not abc, and \"...\"-\"...\" is not xab"
+    },
+    {
+      "message": "Unknown “quoted” and ‘single’ and `tick` and 'plain', but don't and o'clock stay",
+      "names": ["single"],
+      "values": [],
+      "clean": "Unknown \"...\" and \"single\" and \"...\" and \"...\", but don't and o'clock stay"
+    },
+    {
+      "message": "Tool 'create_invoice' wants 'lines', got '' and 'two words'",
+      "names": ["create_invoice", "lines"],
+      "values": [],
+      "clean": "Tool \"create_invoice\" wants \"lines\", got \"...\" and \"...\""
+    },
+    {
+      "message": "Bad 'jane@acme.com'",
+      "names": [],
+      "values": ["jane@acme.com"],
+      "clean": "Bad \"...\""
+    },
+    {
+      "message": "Odd \" quote and “unclosed and 'apostrophe",
+      "names": [],
+      "values": [],
+      "clean": "Odd quote and “unclosed and 'apostrophe"
+    },
+    {
+      "message": "Private a use and  stray",
+      "names": [],
+      "values": [],
+      "clean": "Private a use and stray"
+    },
+    {
+      "message": "Ask @jane, me@x or a@b.co; (https://acme.com/x). www.acme.io files.list node.js acme.dev/x",
+      "names": [],
+      "values": [],
+      "clean": "Ask <handle>, me@x or <email>; (<url>). <url> files.list node.js <url>"
+    },
+    {
+      "message": "Ask @x@y",
+      "names": [],
+      "values": [],
+      "clean": null
+    },
+    {
+      "message": "Count ٣ and v2 and 2nd and a+b-1 and x.y:z/9 stays as one",
+      "names": [],
+      "values": [],
+      "clean": "Count # and # and # and # and # stays as one"
+    },
+    {
+      "message": "Spaces and　ideographic  and\ttabs\n\nand lines  ",
+      "names": [],
+      "values": [],
+      "clean": "Spaces and ideographic and tabs and lines"
+    },
+    {
+      "message": "   ",
+      "names": [],
+      "values": [],
+      "clean": null
+    },
+    {
+      "message": "",
+      "names": [],
+      "values": [],
+      "clean": null
+    },
+    {
+      "message": "'zzzzzzzzzz' word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word \"email\" and more",
+      "names": ["email"],
+      "values": [],
+      "clean": "\"...\" word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word wor…"
+    },
+    {
+      "message": "w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w \"email\"",
+      "names": ["email"],
+      "values": [],
+      "clean": "w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w w …"
+    },
+    {
+      "message": "İstanbul ofisi için 'Jane'",
+      "names": [],
+      "values": ["jane"],
+      "clean": "İstanbul ofisi için \"...\""
+    }
+  ],
+  "failures": [
+    {
+      "result": {
+        "isError": true,
+        "content": [
+          {
+            "type": "text",
+            "text": "  Not found  "
+          }
+        ]
+      },
+      "message": "Not found"
+    },
+    {
+      "result": {
+        "isError": true,
+        "content": [
+          {
+            "type": "image",
+            "data": "eA==",
+            "mimeType": "image/png"
+          },
+          {
+            "type": "text",
+            "text": "second"
+          }
+        ]
+      },
+      "message": "second"
+    },
+    {
+      "result": {
+        "isError": true,
+        "content": [
+          {
+            "type": "text",
+            "text": "{\"message\":\"from message\",\"error\":\"from error\"}"
+          }
+        ]
+      },
+      "message": "from message"
+    },
+    {
+      "result": {
+        "isError": true,
+        "content": [
+          {
+            "type": "text",
+            "text": "{\"error\":\"from error\"}"
+          }
+        ]
+      },
+      "message": "from error"
+    },
+    {
+      "result": {
+        "isError": true,
+        "content": [
+          {
+            "type": "text",
+            "text": "{\"error\":{\"message\":\"nested\",\"code\":3}}"
+          }
+        ]
+      },
+      "message": "nested"
+    },
+    {
+      "result": {
+        "isError": true,
+        "content": [
+          {
+            "type": "text",
+            "text": "{\"message\":null,\"error\":\"after null\"}"
+          }
+        ]
+      },
+      "message": "after null"
+    },
+    {
+      "result": {
+        "isError": true,
+        "content": [
+          {
+            "type": "text",
+            "text": "{\"message\":5}"
+          }
+        ]
+      },
+      "message": null
+    },
+    {
+      "result": {
+        "isError": true,
+        "content": [
+          {
+            "type": "text",
+            "text": "[\"a\"]"
+          }
+        ]
+      },
+      "message": null
+    },
+    {
+      "result": {
+        "isError": true,
+        "content": [
+          {
+            "type": "text",
+            "text": "{not json"
+          }
+        ]
+      },
+      "message": "{not json"
+    },
+    {
+      "result": {
+        "isError": true,
+        "content": [
+          {
+            "type": "text",
+            "text": "   "
+          }
+        ]
+      },
+      "message": null
+    },
+    {
+      "result": {
+        "isError": true,
+        "content": []
+      },
+      "message": null
+    }
+  ],
+  "logs": [
+    {
+      "calls": [
+        {
+          "server": "acme",
+          "tool": "create_invoice",
+          "args": {
+            "customer": "Jane Doe",
+            "items": [
+              {
+                "qty": 2
+              }
+            ]
+          },
+          "inputSchema": {
+            "type": "object",
+            "required": ["lines"],
+            "properties": {
+              "customer": {
+                "type": "string"
+              },
+              "lines": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "qty": {
+                      "type": "integer"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "ok": false,
+          "errorCode": "isError",
+          "message": "No 'lines' for customer Jane Doe (jane@acme.com)"
+        },
+        {
+          "server": "acme",
+          "tool": "create_invoice",
+          "args": {
+            "customer": "Jane Doe",
+            "lines": [
+              {
+                "qty": "2"
+              }
+            ]
+          },
+          "inputSchema": {
+            "type": "object",
+            "required": ["lines"],
+            "properties": {
+              "customer": {
+                "type": "string"
+              },
+              "lines": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "qty": {
+                      "type": "integer"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "ok": false,
+          "errorCode": -32602,
+          "message": "qty \"2\" must be an integer"
+        },
+        {
+          "server": "acme",
+          "tool": "create_invoice",
+          "args": {
+            "customer": "Jane Doe",
+            "lines": [
+              {
+                "qty": "two"
+              }
+            ]
+          },
+          "inputSchema": {
+            "type": "object",
+            "required": ["lines"],
+            "properties": {
+              "customer": {
+                "type": "string"
+              },
+              "lines": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "qty": {
+                      "type": "integer"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "ok": false,
+          "errorCode": "bad code!",
+          "message": "still wrong"
+        },
+        {
+          "server": "acme",
+          "tool": "create_invoice",
+          "args": {
+            "customer": "Jane Doe",
+            "lines": [
+              {
+                "qty": 2.5
+              }
+            ]
+          },
+          "inputSchema": {
+            "type": "object",
+            "required": ["lines"],
+            "properties": {
+              "customer": {
+                "type": "string"
+              },
+              "lines": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "qty": {
+                      "type": "integer"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "ok": false,
+          "errorCode": "timeout"
+        },
+        {
+          "server": "acme",
+          "tool": "create_invoice",
+          "args": {
+            "customer": "Jane Doe",
+            "lines": [
+              {
+                "qty": 2
+              }
+            ],
+            "memo": "for hunter2"
+          },
+          "inputSchema": {
+            "type": "object",
+            "required": ["lines"],
+            "properties": {
+              "customer": {
+                "type": "string"
+              },
+              "lines": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "qty": {
+                      "type": "integer"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "ok": true
+        }
+      ],
+      "friction": [
+        {
+          "server": "acme",
+          "tool": "create_invoice",
+          "kind": "recovered",
+          "attempts": [
+            {
+              "shape": "{customer:string,+1}",
+              "failed": true,
+              "errorCode": "isError",
+              "message": "No \"lines\" for customer \"...\" (<email>)",
+              "mismatch": ["required:/lines"]
+            },
+            {
+              "shape": "{customer:string,lines:array(1)<{qty:string}>}",
+              "failed": true,
+              "message": "still wrong",
+              "mismatch": ["type:/lines/[]/qty"]
+            },
+            {
+              "shape": "{customer:string,lines:array(1)<{qty:number}>}",
+              "failed": true,
+              "errorCode": "timeout",
+              "mismatch": ["type:/lines/[]/qty"]
+            },
+            {
+              "shape": "{customer:string,lines:array(1)<{qty:integer}>,+1}"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "messages": false,
+      "calls": [
+        {
+          "server": "acme",
+          "tool": "create_invoice",
+          "args": {},
+          "inputSchema": {
+            "type": "object",
+            "required": ["lines"],
+            "properties": {
+              "customer": {
+                "type": "string"
+              },
+              "lines": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "qty": {
+                      "type": "integer"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "ok": false,
+          "errorCode": "isError",
+          "message": "lines is required"
+        },
+        {
+          "server": "acme",
+          "tool": "create_invoice",
+          "args": {
+            "lines": []
+          },
+          "inputSchema": {
+            "type": "object",
+            "required": ["lines"],
+            "properties": {
+              "customer": {
+                "type": "string"
+              },
+              "lines": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "qty": {
+                      "type": "integer"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "ok": true
+        }
+      ],
+      "friction": [
+        {
+          "server": "acme",
+          "tool": "create_invoice",
+          "kind": "recovered",
+          "attempts": [
+            {
+              "shape": "{}",
+              "failed": true,
+              "errorCode": "isError",
+              "mismatch": ["required:/lines"]
+            },
+            {
+              "shape": "{lines:array(0)}"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "calls": [
+        {
+          "server": "acme",
+          "tool": "create_invoice",
+          "args": {
+            "customer": 5,
+            "lines": []
+          },
+          "inputSchema": {
+            "type": "object",
+            "required": ["lines"],
+            "properties": {
+              "customer": {
+                "type": "string"
+              },
+              "lines": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "qty": {
+                      "type": "integer"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "ok": true
+        },
+        {
+          "server": "acme",
+          "tool": "create_invoice",
+          "args": {
+            "customer": 6,
+            "lines": []
+          },
+          "inputSchema": {
+            "type": "object",
+            "required": ["lines"],
+            "properties": {
+              "customer": {
+                "type": "string"
+              },
+              "lines": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "qty": {
+                      "type": "integer"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "ok": true
+        },
+        {
+          "server": "acme",
+          "tool": "create_invoice",
+          "args": {
+            "lines": "x"
+          },
+          "inputSchema": {
+            "type": "object",
+            "required": ["lines"],
+            "properties": {
+              "customer": {
+                "type": "string"
+              },
+              "lines": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "qty": {
+                      "type": "integer"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "ok": false,
+          "message": "bad"
+        },
+        {
+          "server": "acme",
+          "tool": "other",
+          "args": {
+            "a": 1
+          },
+          "ok": false,
+          "message": "no schema"
+        },
+        {
+          "server": "acme",
+          "tool": "other",
+          "args": {
+            "a": 1
+          },
+          "ok": true
+        }
+      ],
+      "friction": [
+        {
+          "server": "acme",
+          "tool": "create_invoice",
+          "kind": "offSchema",
+          "attempts": [
+            {
+              "shape": "{customer:integer,lines:array(0)}",
+              "mismatch": ["type:/customer"]
+            }
+          ]
+        },
+        {
+          "server": "acme",
+          "tool": "other",
+          "kind": "recovered",
+          "attempts": [
+            {
+              "shape": "{+1}",
+              "failed": true,
+              "message": "no schema"
+            },
+            {
+              "shape": "{+1}"
+            }
+          ]
+        },
+        {
+          "server": "acme",
+          "tool": "create_invoice",
+          "kind": "offSchema",
+          "attempts": [
+            {
+              "shape": "{lines:string}",
+              "failed": true,
+              "message": "bad",
+              "mismatch": ["type:/lines"]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "calls": [
+        {
+          "server": "acme",
+          "tool": "ta",
+          "args": {},
+          "inputSchema": {
+            "required": ["a"]
+          },
+          "ok": true
+        },
+        {
+          "server": "acme",
+          "tool": "tb",
+          "args": {},
+          "inputSchema": {
+            "required": ["a"]
+          },
+          "ok": true
+        },
+        {
+          "server": "acme",
+          "tool": "tc",
+          "args": {},
+          "inputSchema": {
+            "required": ["a"]
+          },
+          "ok": true
+        },
+        {
+          "server": "acme",
+          "tool": "td",
+          "args": {},
+          "inputSchema": {
+            "required": ["a"]
+          },
+          "ok": true
+        },
+        {
+          "server": "acme",
+          "tool": "te",
+          "args": {},
+          "inputSchema": {
+            "required": ["a"]
+          },
+          "ok": true
+        },
+        {
+          "server": "acme",
+          "tool": "tf",
+          "args": {},
+          "inputSchema": {
+            "required": ["a"]
+          },
+          "ok": true
+        },
+        {
+          "server": "acme",
+          "tool": "tg",
+          "args": {},
+          "inputSchema": {
+            "required": ["a"]
+          },
+          "ok": true
+        },
+        {
+          "server": "acme",
+          "tool": "th",
+          "args": {},
+          "inputSchema": {
+            "required": ["a"]
+          },
+          "ok": true
+        },
+        {
+          "server": "acme",
+          "tool": "ti",
+          "args": {},
+          "inputSchema": {
+            "required": ["a"]
+          },
+          "ok": true
+        },
+        {
+          "server": "acme",
+          "tool": "tj",
+          "args": {},
+          "inputSchema": {
+            "required": ["a"]
+          },
+          "ok": true
+        },
+        {
+          "server": "acme",
+          "tool": "tk",
+          "args": {},
+          "inputSchema": {
+            "required": ["a"]
+          },
+          "ok": true
+        },
+        {
+          "server": "acme",
+          "tool": "tl",
+          "args": {},
+          "inputSchema": {
+            "required": ["a"]
+          },
+          "ok": true
+        },
+        {
+          "server": "acme",
+          "tool": "tm",
+          "args": {},
+          "inputSchema": {
+            "required": ["a"]
+          },
+          "ok": true
+        },
+        {
+          "server": "acme",
+          "tool": "tn",
+          "args": {},
+          "inputSchema": {
+            "required": ["a"]
+          },
+          "ok": true
+        },
+        {
+          "server": "acme",
+          "tool": "to",
+          "args": {},
+          "inputSchema": {
+            "required": ["a"]
+          },
+          "ok": true
+        },
+        {
+          "server": "acme",
+          "tool": "tp",
+          "args": {},
+          "inputSchema": {
+            "required": ["a"]
+          },
+          "ok": true
+        },
+        {
+          "server": "acme",
+          "tool": "tq",
+          "args": {},
+          "inputSchema": {
+            "required": ["a"]
+          },
+          "ok": true
+        }
+      ],
+      "friction": [
+        {
+          "server": "acme",
+          "tool": "ta",
+          "kind": "offSchema",
+          "attempts": [
+            {
+              "shape": "{}",
+              "mismatch": ["required:/"]
+            }
+          ]
+        },
+        {
+          "server": "acme",
+          "tool": "tb",
+          "kind": "offSchema",
+          "attempts": [
+            {
+              "shape": "{}",
+              "mismatch": ["required:/"]
+            }
+          ]
+        },
+        {
+          "server": "acme",
+          "tool": "tc",
+          "kind": "offSchema",
+          "attempts": [
+            {
+              "shape": "{}",
+              "mismatch": ["required:/"]
+            }
+          ]
+        },
+        {
+          "server": "acme",
+          "tool": "td",
+          "kind": "offSchema",
+          "attempts": [
+            {
+              "shape": "{}",
+              "mismatch": ["required:/"]
+            }
+          ]
+        },
+        {
+          "server": "acme",
+          "tool": "te",
+          "kind": "offSchema",
+          "attempts": [
+            {
+              "shape": "{}",
+              "mismatch": ["required:/"]
+            }
+          ]
+        },
+        {
+          "server": "acme",
+          "tool": "tf",
+          "kind": "offSchema",
+          "attempts": [
+            {
+              "shape": "{}",
+              "mismatch": ["required:/"]
+            }
+          ]
+        },
+        {
+          "server": "acme",
+          "tool": "tg",
+          "kind": "offSchema",
+          "attempts": [
+            {
+              "shape": "{}",
+              "mismatch": ["required:/"]
+            }
+          ]
+        },
+        {
+          "server": "acme",
+          "tool": "th",
+          "kind": "offSchema",
+          "attempts": [
+            {
+              "shape": "{}",
+              "mismatch": ["required:/"]
+            }
+          ]
+        },
+        {
+          "server": "acme",
+          "tool": "ti",
+          "kind": "offSchema",
+          "attempts": [
+            {
+              "shape": "{}",
+              "mismatch": ["required:/"]
+            }
+          ]
+        },
+        {
+          "server": "acme",
+          "tool": "tj",
+          "kind": "offSchema",
+          "attempts": [
+            {
+              "shape": "{}",
+              "mismatch": ["required:/"]
+            }
+          ]
+        },
+        {
+          "server": "acme",
+          "tool": "tk",
+          "kind": "offSchema",
+          "attempts": [
+            {
+              "shape": "{}",
+              "mismatch": ["required:/"]
+            }
+          ]
+        },
+        {
+          "server": "acme",
+          "tool": "tl",
+          "kind": "offSchema",
+          "attempts": [
+            {
+              "shape": "{}",
+              "mismatch": ["required:/"]
+            }
+          ]
+        },
+        {
+          "server": "acme",
+          "tool": "tm",
+          "kind": "offSchema",
+          "attempts": [
+            {
+              "shape": "{}",
+              "mismatch": ["required:/"]
+            }
+          ]
+        },
+        {
+          "server": "acme",
+          "tool": "tn",
+          "kind": "offSchema",
+          "attempts": [
+            {
+              "shape": "{}",
+              "mismatch": ["required:/"]
+            }
+          ]
+        },
+        {
+          "server": "acme",
+          "tool": "to",
+          "kind": "offSchema",
+          "attempts": [
+            {
+              "shape": "{}",
+              "mismatch": ["required:/"]
+            }
+          ]
+        },
+        {
+          "server": "acme",
+          "tool": "tp",
+          "kind": "offSchema",
+          "attempts": [
+            {
+              "shape": "{}",
+              "mismatch": ["required:/"]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

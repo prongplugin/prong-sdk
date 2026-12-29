@@ -1,0 +1,40 @@
+{
+  "_comment": "userHash(salt, userId): the first 22 characters of base64url(HMAC-SHA256(key: the salt's UTF-8, message: the userId's UTF-8)), unpadded. A salt shorter than 16 characters, or an empty userId, is refused.",
+  "hashes": [
+    {
+      "salt": "Yq3x9WcR0n8vJ2kLmT5sQ1uZaB7dE4fG6hI0jK2lM9o",
+      "userId": "user_8f2c41",
+      "user": "nOzRlFIG4a5c3J69rUZKfj"
+    },
+    {
+      "salt": "Yq3x9WcR0n8vJ2kLmT5sQ1uZaB7dE4fG6hI0jK2lM9o",
+      "userId": "jane@example.com",
+      "user": "Ab6fjVDCiFXU4UbiPHdbpQ"
+    },
+    {
+      "salt": "a-different-salt-of-thirty-two-chars",
+      "userId": "jane@example.com",
+      "user": "fNzRO29Exq7UdFUo8T8cP-"
+    },
+    {
+      "salt": "Yq3x9WcR0n8vJ2kLmT5sQ1uZaB7dE4fG6hI0jK2lM9o",
+      "userId": "Zoë Ünïcode 用户",
+      "user": "bYv6P0M8y61vPvPPiw1spx"
+    },
+    {
+      "salt": "sixteen-chars-ok",
+      "userId": "42",
+      "user": "e3w33vsRwiXm0rPMg7rIyZ"
+    }
+  ],
+  "refused": [
+    {
+      "salt": "too-short",
+      "userId": "user_1"
+    },
+    {
+      "salt": "sixteen-chars-ok",
+      "userId": ""
+    }
+  ]
+}

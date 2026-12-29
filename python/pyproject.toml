@@ -1,0 +1,34 @@
+[project]
+name = "prong"
+version = "0.1.0"
+description = "Prong's client for agent developers: search Prong's directory of agent plugins, get install plans, keep installs current and report how they went."
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.11"
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "Operating System :: OS Independent",
+  "Typing :: Typed",
+]
+# For checking Prong's signatures (prong/signatures.py): the standard library has no ECDSA.
+dependencies = ["cryptography>=51.0.1"]
+
+[project.optional-dependencies]
+# For prong.oauth, the MCP SDK's OAuth provider held to a plan's sign-in. It reads the SDK's OAuth context, as of mcp 2.
+mcp = ["mcp>=2.3.0,<3"]
+
+[project.urls]
+Homepage = "https://prong.com/docs/"
+Source = "https://github.com/prongplugin/prong-sdk"
+Issues = "https://github.com/prongplugin/prong-sdk/issues"
+
+[build-system]
+requires = ["setuptools>=84.2.1"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["prong"]
+
+[tool.setuptools.package-data]
+# PEP 561: the package's annotations are for type checkers to use.
+prong = ["py.typed"]

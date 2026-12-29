@@ -1,0 +1,18 @@
+{
+  "name": "prong-cli-sample",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "prong": "bun src/main.ts",
+    "check": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "1.20.0",
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "@prong/client": "link:../.."
+  },
+  "devDependencies": {
+    "@types/bun": "1.4.5",
+    "typescript": "6.0.3"
+  }
+}
