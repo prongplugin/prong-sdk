@@ -149,12 +149,13 @@ Outcome = TypedDict(
 # OutcomeKind is how an install of one server went.
 #
 # - installed: OutcomeInstalled is connected and working.
+# - adopted: OutcomeAdopted is a server the user had connected before the agent used Prong, connected and working: report it once, from your backend, to bring the install to Prong. Its sessions count as any install's do, and it isn't counted as a new install.
 # - failedSignIn: OutcomeFailedSignIn is a sign-in that failed.
 # - unreachable: OutcomeUnreachable is a server the host couldn't reach.
 # - abandoned: OutcomeAbandoned is a user who closed the sign-in.
 # - removed: OutcomeRemoved is a host that revoked its tokens at the authorization server (RFC 7009).
 # - forgotten: OutcomeForgotten is a host that dropped its tokens without revoking them, where the server offers no revocation.
-OutcomeKind = Literal["installed", "failedSignIn", "unreachable", "abandoned", "removed", "forgotten"]
+OutcomeKind = Literal["installed", "adopted", "failedSignIn", "unreachable", "abandoned", "removed", "forgotten"]
 
 # Reason is a short, machine-readable reason for a failure, with no user data.
 Reason = Literal["dcrRefused", "cimdRefused", "tokenExchange", "noTools", "timeout", "other"]

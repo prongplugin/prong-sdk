@@ -57,6 +57,10 @@ type OutcomeKind string
 const (
 	// OutcomeInstalled is connected and working.
 	OutcomeInstalled OutcomeKind = "installed"
+	// OutcomeAdopted is a server the user had connected before the agent used Prong, connected and working: report it
+	// once, from your backend, to bring the install to Prong. Its sessions count as any install's do, and it isn't
+	// counted as a new install.
+	OutcomeAdopted OutcomeKind = "adopted"
 	// OutcomeFailedSignIn is a sign-in that failed.
 	OutcomeFailedSignIn OutcomeKind = "failedSignIn"
 	// OutcomeUnreachable is a server the host couldn't reach.
