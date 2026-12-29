@@ -132,6 +132,7 @@ PluginCard = TypedDict(
         "name": "str",
         "provider": NotRequired["Provider | None"],
         "rating": NotRequired["Rating | None"],
+        "runBy": NotRequired["list[str]"],
         "seq": "int",
         "summary": NotRequired["str"],
         "version": "str",

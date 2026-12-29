@@ -22,6 +22,10 @@ type PluginCard struct {
 	Levels      []plugin.Level    `json:"levels,omitempty"`
 	Developer   *plugin.Developer `json:"developer,omitempty"`
 	Provider    *plugin.Provider  `json:"provider,omitempty"`
+	// RunBy are the domains the plugin's servers are on, such as notion.com. Many plugins are named for a product
+	// someone else makes ("Google Ads by Acme"), so show it with the name: it says whose servers the user connects to.
+	// It's empty for a plugin with no server.
+	RunBy []string `json:"runBy,omitempty"`
 	// Installable is false when this agent must set the plugin up first (see setups.Unlockable): its own OAuth client
 	// with a provider, or an agent-scope input. Whether a particular host can install it is that host's plan, from
 	// plugins.Get.
