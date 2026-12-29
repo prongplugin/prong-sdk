@@ -31,8 +31,8 @@ const (
 	// ReasonCursorExpired says a cursor no longer holds: a change-feed cursor because the agent's selection or setups
 	// changed, a search cursor because the results' order changed. Read or search again from the beginning.
 	ReasonCursorExpired Reason = "cursorExpired"
-	// ReasonSignupClosed says Prong isn't taking sign-ups from agents for that address: before launch only Prong's
-	// staff's addresses may sign up, and an address whose dashboard account Prong disabled never may.
+	// ReasonSignupClosed says Prong isn't taking sign-ups from agents for that address: before launch only addresses
+	// Prong has invited may sign up, and one whose dashboard account Prong disabled never may.
 	ReasonSignupClosed Reason = "signupClosed"
 	// ReasonTooManyKeys says agents already made as many working sandbox keys for that address as Prong allows. The
 	// owner can revoke some on the dashboard, or make keys there.

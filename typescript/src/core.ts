@@ -31,8 +31,8 @@ export type Reason =
    */
   | "cursorExpired"
   /**
-   * ReasonSignupClosed says Prong isn't taking sign-ups from agents for that address: before launch only Prong's
-   * staff's addresses may sign up, and an address whose dashboard account Prong disabled never may.
+   * ReasonSignupClosed says Prong isn't taking sign-ups from agents for that address: before launch only addresses
+   * Prong has invited may sign up, and one whose dashboard account Prong disabled never may.
    */
   | "signupClosed"
   /**
