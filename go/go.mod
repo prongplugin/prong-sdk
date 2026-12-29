@@ -1,6 +1,6 @@
 module github.com/prongplugin/prong-sdk/go
 
-go 1.27.5
+go 1.27
 
 require (
 	github.com/modelcontextprotocol/go-sdk v1.9.1
