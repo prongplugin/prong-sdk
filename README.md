@@ -37,7 +37,7 @@ Until Prong launches, its documentation is open only to people signed in to its 
 
 ## Releases
 
-Each client is versioned on its own and released from GitHub Actions, by
+The clients are released from GitHub Actions, together at one version or one at a time, by
 [`.github/workflows/release.yml`](.github/workflows/release.yml): to npm and PyPI with provenance, and as a tag for the
 Go module. A release's tag, such as `typescript/v0.1.0`, is the commit it was built from.
 

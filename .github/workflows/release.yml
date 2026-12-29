@@ -1,7 +1,8 @@
 name: Release
 run-name: Release ${{ inputs.client }} ${{ inputs.version }}
-# Run by hand on main, it releases one client: typescript to npm, python to PyPI, go to the Go module proxy. Each
-# publishing job waits for an approval in the "release" environment, and the release is then tagged <client>/v<version>.
+# Run by hand on main, it releases the clients at one version, or one of them: typescript to npm, python to PyPI, go to
+# the Go module proxy. Every publishing job waits for every build, so that they all come to the "release" environment
+# together and one approval lets them all through. Each release is then tagged <client>/v<version>.
 on:
   workflow_dispatch:
     inputs:
@@ -9,7 +10,9 @@ on:
         description: The client to release
         type: choice
         required: true
+        default: all
         options:
+          - all
           - typescript
           - python
           - go
@@ -19,7 +22,7 @@ on:
         required: true
 concurrency:
   cancel-in-progress: false
-  group: ${{ github.workflow }}-${{ inputs.client }}
+  group: ${{ github.workflow }}
 permissions:
   contents: read
 jobs:
@@ -39,20 +42,23 @@ jobs:
           fail() { echo "::error::$1"; exit 1; }
           [ "$GITHUB_REF" = refs/heads/main ] || fail "releases are made from main, not $GITHUB_REF"
           [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "$VERSION isn't a version such as 0.1.0"
-          case "$CLIENT" in
-            typescript) have=$(jq -r .version typescript/package.json) ;;
-            python) have=$(python3 -c 'import tomllib; print(tomllib.load(open("python/pyproject.toml", "rb"))["project"]["version"])') ;;
-            go) have=$VERSION ;;
-          esac
-          [ "$have" = "$VERSION" ] || fail "the $CLIENT client on main is $have, not $VERSION"
-          if git ls-remote --exit-code origin "refs/tags/$CLIENT/v$VERSION"; then
-            fail "$CLIENT/v$VERSION is already released"
-          fi
+          [ "$CLIENT" = all ] && clients="typescript python go" || clients=$CLIENT
+          for client in $clients; do
+            case "$client" in
+              typescript) have=$(jq -r .version typescript/package.json) ;;
+              python) have=$(python3 -c 'import tomllib; print(tomllib.load(open("python/pyproject.toml", "rb"))["project"]["version"])') ;;
+              go) have=$VERSION ;;
+            esac
+            [ "$have" = "$VERSION" ] || fail "the $client client on main is $have, not $VERSION"
+            if git ls-remote --exit-code origin "refs/tags/$client/v$VERSION"; then
+              fail "$client/v$VERSION is already released"
+            fi
+          done
 
   npm-build:
     name: npm-build
     needs: check
-    if: inputs.client == 'typescript'
+    if: contains(fromJSON('["all", "typescript"]'), inputs.client)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
@@ -101,7 +107,10 @@ jobs:
   # Apart from the build, so nothing the build installs runs with the job's OIDC token.
   npm:
     name: npm
-    needs: npm-build
+    needs: [npm-build, pypi-build, go-test]
+    if: >-
+      ${{ !cancelled() && needs.npm-build.result == 'success' &&
+      !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment:
@@ -128,7 +137,7 @@ jobs:
   pypi-build:
     name: pypi-build
     needs: check
-    if: inputs.client == 'python'
+    if: contains(fromJSON('["all", "python"]'), inputs.client)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
@@ -163,7 +172,10 @@ jobs:
   # Apart from the build, so nothing the build installs runs with the job's OIDC token.
   pypi:
     name: pypi
-    needs: pypi-build
+    needs: [npm-build, pypi-build, go-test]
+    if: >-
+      ${{ !cancelled() && needs.pypi-build.result == 'success' &&
+      !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment:
@@ -183,7 +195,7 @@ jobs:
   go-test:
     name: go-test
     needs: check
-    if: inputs.client == 'go'
+    if: contains(fromJSON('["all", "go"]'), inputs.client)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     defaults:
@@ -202,7 +214,10 @@ jobs:
   # A Go module's tag is its release, so this one needs the approval.
   go:
     name: go
-    needs: go-test
+    needs: [npm-build, pypi-build, go-test]
+    if: >-
+      ${{ !cancelled() && needs.go-test.result == 'success' &&
+      !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment:
@@ -211,15 +226,16 @@ jobs:
     permissions:
       contents: write
     steps:
-      - &tag
-        name: Tag the release
+      - name: Tag the release
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ inputs.client }}/v${{ inputs.version }}
-        # A rerun finds the tag its first attempt made.
-        run: |
-          gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$TAG" -f sha="$GITHUB_SHA" --silent ||
-            [ "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq .object.sha)" = "$GITHUB_SHA" ]
+          TAG: go/v${{ inputs.version }}
+        run: &tag |
+          for tag in $TAG; do
+            # A rerun finds the tag its first attempt made.
+            gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$tag" -f sha="$GITHUB_SHA" --silent ||
+              [ "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" --jq .object.sha)" = "$GITHUB_SHA" ]
+          done
       # So the proxy, and pkg.go.dev after it, have the version now rather than when somebody first asks.
       - name: Fetch the version through the module proxy
         env:
@@ -236,4 +252,10 @@ jobs:
     permissions:
       contents: write
     steps:
-      - *tag
+      - name: Tag the releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: >-
+            ${{ needs.npm.result == 'success' && format('typescript/v{0}', inputs.version) || '' }}
+            ${{ needs.pypi.result == 'success' && format('python/v{0}', inputs.version) || '' }}
+        run: *tag
