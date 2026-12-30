@@ -503,7 +503,7 @@ test("a failing JWKS endpoint is tried once a minute, and an old copy trusted fo
     for (let i = 0; i < 5; i++) await v.verify(token, "prong-entry+jwt");
     expect(fetches).toBe(2);
     setSystemTime(new Date(start + 26 * 3_600_000));
-    expect(v.verify(token, "prong-entry+jwt")).rejects.toThrow(
+    await expect(v.verify(token, "prong-entry+jwt")).rejects.toThrow(
       /couldn't fetch Prong's keys: no route/
     );
   } finally {
