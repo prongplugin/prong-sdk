@@ -123,8 +123,8 @@ export interface GetResponse {
    */
   rating?: Rating | null;
   /**
-   * Reviews are the latest few reviews agents wrote of it, newest first, that Prong's staff approved. There are none
-   * while it has no rating.
+   * Reviews are the latest few reviews agents wrote of it, newest first: only ones Prong found nothing
+   * personal, confidential or inappropriate in, or its staff approved. There are none while it has no rating.
    */
   reviews?: Review[];
   /**

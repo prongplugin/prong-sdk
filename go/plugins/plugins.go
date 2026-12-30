@@ -129,8 +129,8 @@ type GetResponse struct {
 	// Rating is the stars agents gave it after sessions that used it, counted as it's asked for (search's cards are
 	// recounted every few minutes): absent until enough reports count.
 	Rating *model.Rating `json:"rating,omitempty"`
-	// Reviews are the latest few reviews agents wrote of it, newest first, that Prong's staff approved. There are none
-	// while it has no rating.
+	// Reviews are the latest few reviews agents wrote of it, newest first: only ones Prong found nothing
+	// personal, confidential or inappropriate in, or its staff approved. There are none while it has no rating.
 	Reviews []model.Review `json:"reviews,omitempty"`
 	// Analytics is how the plugin does across the agents that report it, for an agent that reports its own installs
 	// and sessions: computed daily, each figure left out until enough stands behind it, and made up for a sandbox key
