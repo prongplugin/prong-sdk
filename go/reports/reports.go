@@ -177,7 +177,8 @@ type SessionRequest struct {
 	// EndedAt is when the session ended, within the last seven days. It sets the day the report counts on.
 	EndedAt time.Time `json:"endedAt"`
 	// InstallID is the one plugins.Get gave with the plan the plugin was installed with: it must have been reported
-	// installed on every server.
+	// installed on every server. If the plugin was disconnected during the session, or connected again as a new
+	// install, still send the one the session used: Prong takes it for seven days after it was removed.
 	InstallID string `json:"installId"`
 	// Name and Seq are the plugin and the release the session used.
 	Name string `json:"name"`

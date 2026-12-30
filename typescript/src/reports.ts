@@ -137,7 +137,8 @@ export interface SessionRequest {
   endedAt: string;
   /**
    * InstallID is the one plugins.Get gave with the plan the plugin was installed with: it must have been reported
-   * installed on every server.
+   * installed on every server. If the plugin was disconnected during the session, or connected again as a new
+   * install, still send the one the session used: Prong takes it for seven days after it was removed.
    */
   installId: string;
   /** Name and Seq are the plugin and the release the session used. */
