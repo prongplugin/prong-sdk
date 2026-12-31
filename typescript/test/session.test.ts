@@ -21,9 +21,7 @@ test("the tally counts each tool's calls and keeps codes, never messages", () =>
   expect(t.plugins).toEqual([acme, notes]);
   const prompt = t.prompt();
   expect(prompt).toContain("Rate each plugin listed below");
-  expect(prompt).toContain(
-    "- acme (release 42)\n  - server acme, tool search_contacts: 1 calls, 0 failed\n"
-  );
+  expect(prompt).toContain("- acme\n  - server acme, tool search_contacts: 1 calls, 0 failed\n");
   expect(prompt).toContain("  - server acme, tool update_contact: 4 calls, 3 failed\n");
   const [r] = t.reports("c_1:1", new Date("2026-11-24T18:00:00Z"), {
     plugins: [
@@ -33,7 +31,7 @@ test("the tally counts each tool's calls and keeps codes, never messages", () =>
         stars: 3,
         missing: "set a contact's photo",
         review: "  Finds contacts quickly, but can't change a photo.  ",
-        narrative: "x".repeat(2001),
+        note: "x".repeat(301),
         tools: [
           { server: "acme", tool: "update_contact", stars: 2 },
           { server: "acme", tool: "update_contact", stars: 4 },
@@ -66,7 +64,7 @@ test("the tally counts each tool's calls and keeps codes, never messages", () =>
 
 test("a plugin the model left out or judged outside the rubric gets no report", () => {
   const t = tally();
-  const none = { missing: "", review: "", narrative: "", tools: [] };
+  const none = { missing: "", review: "", note: "", tools: [] };
   const got = t.reports("c_1:1", new Date(), {
     plugins: [{ name: "acme", outcome: "done", stars: 0, ...none }],
   });
@@ -93,7 +91,7 @@ test("the schema is strict: every property required", () => {
   expect(item.additionalProperties).toBe(false);
 });
 
-const blank = { missing: "", review: "", narrative: "", tools: [] };
+const blank = { missing: "", review: "", note: "", tools: [] };
 
 test("a new install of a plugin starts its count again", () => {
   const t = new SessionTally();
@@ -111,7 +109,7 @@ test("a new install of a plugin starts its count again", () => {
 test("a plugin used without a call is in the prompt and reported", () => {
   const t = new SessionTally();
   t.use({ name: "style", seq: 1, installId: "inst_s" });
-  expect(t.prompt()).toContain("- style (release 1): no tool calls\n");
+  expect(t.prompt()).toContain("- style: no tool calls\n");
   const [r] = t.reports("c", new Date(), {
     plugins: [{ name: "style", outcome: "done", stars: 4, ...blank }],
   });

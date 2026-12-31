@@ -285,7 +285,8 @@ type Judgement struct {
 	Review string `json:"review,omitempty"`
 	// Tools are the agent's stars for each tool it called, by the rubric, matching Calls by server and tool.
 	Tools []ToolStars `json:"tools,omitempty"`
-	// Narrative is what the agent tried, for the plugin's developer only, at most 2000 characters, in general terms.
+	// Narrative is what made the plugin easy or hard for an agent to use, for its developer only, at most 2000
+	// characters, in general terms: never what the agent did with it. The clients send the rubric's note here.
 	Narrative string `json:"narrative,omitempty"`
 }
 
@@ -306,7 +307,27 @@ type ToolStars struct {
 	Server string `json:"server"`
 	Tool   string `json:"tool"`
 	Stars  int    `json:"stars"`
+	// Tags are what the tool was like to use, by the rubric, each at most once.
+	Tags []ToolTag `json:"tags,omitempty"`
 }
+
+// ToolTag is one thing a tool was like to use, from a fixed list, so it can hold nothing of the session.
+type ToolTag string
+
+// The tags.
+const (
+	TagEasyToCall         ToolTag = "easyToCall"
+	TagRightSizedResults  ToolTag = "rightSizedResults"
+	TagHelpfulErrors      ToolTag = "helpfulErrors"
+	TagUnclearDescription ToolTag = "unclearDescription"
+	TagHardInputs         ToolTag = "hardInputs"
+	TagResultsTooLong     ToolTag = "resultsTooLong"
+	TagNoWayToNarrow      ToolTag = "noWayToNarrow"
+	TagUnhelpfulErrors    ToolTag = "unhelpfulErrors"
+	TagTooManyCalls       ToolTag = "tooManyCalls"
+	TagSlow               ToolTag = "slow"
+	TagUnreliable         ToolTag = "unreliable"
+)
 
 // SessionResponse is what Prong did with the report.
 type SessionResponse struct {

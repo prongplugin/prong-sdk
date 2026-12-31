@@ -224,7 +224,7 @@ test("a report the store refuses is offered again, not lost with its session", a
 test("review's judgement goes with the plugins it judged, and the rest carry their counts", async () => {
   const t = setup([], {
     review: async (s) => {
-      expect(s.prompt()).toContain("- acme (release 42)");
+      expect(s.prompt()).toContain("- acme");
       return {
         plugins: [
           {
@@ -233,7 +233,7 @@ test("review's judgement goes with the plugins it judged, and the rest carry the
             stars: 5,
             missing: "",
             review: "",
-            narrative: "",
+            note: "",
             tools: [],
           },
         ],
@@ -348,4 +348,62 @@ test("a user goes to Prong only as its hash under the salt", async () => {
   const unsalted = setup();
   expect(() => unsalted.telemetry.instrument(new FakeMcp(unsalted.clock), use)).toThrow(/userSalt/);
   expect(() => unsalted.telemetry.session().call(use, "search", { ok: true })).toThrow(/userSalt/);
+});
+
+// The check decides what leaves the agent, so a text it drops, leaves out or never answers on must not be sent.
+test("only the texts the check keeps are sent, with the stars and tags either way", async () => {
+  const written = {
+    plugins: [
+      {
+        name: "acme",
+        outcome: "done",
+        stars: 4,
+        missing: "set a contact's photo",
+        review: "Finds contacts quickly.",
+        note: "Drafted the severance letter without trouble.",
+        tools: [
+          {
+            server: "acme",
+            tool: "search",
+            stars: 3,
+            tags: ["resultsTooLong", "madeUp", "resultsTooLong"],
+          },
+        ],
+      },
+    ],
+  };
+  const judgement = {
+    outcome: "done",
+    stars: 4,
+    tools: [{ server: "acme", tool: "search", stars: 3, tags: ["resultsTooLong"] }],
+  };
+  const keep = { review: "keep", missing: "keep", note: "drop" };
+  const kept = { review: "Finds contacts quickly.", missing: "set a contact's photo" };
+  const asked: string[] = [];
+  const cases: [() => Promise<string | undefined>, object][] = [
+    [
+      async () => "```json\n" + JSON.stringify({ plugins: [{ name: "acme", ...keep }] }) + "\n```",
+      kept,
+    ],
+    [async () => JSON.stringify({ plugins: [{ name: "notes", ...keep }] }), {}],
+    [async () => "Keep them all.", {}],
+    [async () => undefined, {}],
+    [() => Promise.reject(new Error("the model's client")), {}],
+  ];
+  for (const [check, texts] of cases) {
+    const t = setup([], {
+      review: async () => "Here it is: " + JSON.stringify(written),
+      check: (prompt) => {
+        asked.push(prompt);
+        return check();
+      },
+    });
+    const session = t.telemetry.session();
+    session.call(acme, "search", { ok: true });
+    await session.end();
+    await t.telemetry.tick();
+    expect(t.sessions()[0]?.judgement as object).toEqual({ ...judgement, ...texts });
+  }
+  expect(asked[0]).toContain("Drafted the severance letter");
+  expect(asked[0]).toContain('"search"');
 });

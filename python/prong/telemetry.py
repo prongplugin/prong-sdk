@@ -93,7 +93,7 @@ class EndedSession:
     their schema. Ask your model only when it's more than 0, if that's all you ask it for."""
 
     def prompt(self) -> str:
-        """The rubric with the host's counts after it, for your model, with JUDGEMENT_SCHEMA."""
+        """The rubric with JUDGEMENT_SCHEMA and the host's counts after it, for your model."""
         return self._tally.prompt()
 
 
@@ -130,9 +130,14 @@ class Telemetry:
 
     review is the optional judgement by your own model. Leave it out and each report carries the host's counts alone,
     which Prong adds to the plugin's totals with no stars. Given, it's awaited once a session ends: give your model the
-    session with session.prompt(), ask for JSON in JUDGEMENT_SCHEMA, and return its answer. A plugin it leaves out or
-    judges outside the rubric, and every plugin when it raises or returns None, is reported with its counts alone.
-    Telemetry never calls a model itself.
+    session with session.prompt() as one more message, and return its answer: the JSON as text, or its parse. A plugin it
+    leaves out or judges outside the rubric, and every plugin when it raises or returns None, is reported with its counts
+    alone. Telemetry never calls a model itself.
+
+    check has a model look at the texts review wrote before anything is sent. Give it the prompt alone, never the session:
+    it's there to drop a text that says something of the session, and a fresh reader can tell. Return its answer, as
+    review does. Only the texts it says to keep are sent; when it raises or returns None, none are, and the stars and
+    counts still go. It isn't awaited for a review with no texts. We recommend it wherever you use review.
 
     observe hears each call instrument saw, with what was sent and what came back, in your process. Nothing it sees is
     sent to Prong, and what it raises is ignored.
@@ -158,6 +163,7 @@ class Telemetry:
         idle: float = SESSION_IDLE,
         interval: float = 5.0,
         review: Callable[[EndedSession], Awaitable[Mapping[str, Any] | str | None]] | None = None,
+        check: Callable[[str], Awaitable[Mapping[str, Any] | str | None]] | None = None,
         observe: Callable[[ObservedCall], None] | None = None,
         friction: bool | Mapping[str, bool] = True,
         now: Callable[[], float] = time.time,
@@ -171,6 +177,7 @@ class Telemetry:
         self._idle = idle
         self._interval = interval
         self._review = review
+        self._check = check
         self._observe = observe
         self._friction = (None if friction is False
                           else {"messages": bool(friction.get("messages", True))} if isinstance(friction, Mapping)
@@ -333,7 +340,8 @@ class Telemetry:
                 answer = await self._review(EndedSession(s.session.key, s.session.id, ended_at, s.tally.plugins, s.tally,
                                                          sum(len(f) for f in evidence.values())))
                 if answer is not None:
-                    judged = s.tally.reports(s.session.id, ended_at, dict(answer) if isinstance(answer, Mapping) else answer)
+                    answer = await self._checked(s.tally, dict(answer) if isinstance(answer, Mapping) else answer)
+                    judged = s.tally.reports(s.session.id, ended_at, answer)
             except Exception:  # noqa: BLE001 - a review that fails leaves the counts
                 judged = []
         names = {r["name"] for r in judged}
@@ -345,6 +353,16 @@ class Telemetry:
             if users.get(request["name"]) is not None:
                 request["user"] = users[request["name"]]
             await self._enqueue({"kind": "session", "request": request})
+
+    async def _checked(self, tally: SessionTally, answer: dict[str, Any] | str) -> dict[str, Any] | str:
+        prompt = tally.check_prompt(answer) if self._check is not None else None
+        if self._check is None or prompt is None:
+            return answer
+        try:
+            check = await self._check(prompt)
+            return tally.checked(answer, dict(check) if isinstance(check, Mapping) else check)
+        except Exception:  # noqa: BLE001 - a check that fails keeps no text
+            return tally.checked(answer, None)
 
     # A report the store wouldn't take (a database briefly down, say) is held here and offered again on each tick,
     # since its session has ended and nothing else would make it again.

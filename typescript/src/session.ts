@@ -3,9 +3,9 @@
 // generated.
 
 import type { SessionOutcome, SessionRequest, ToolCalls, ToolStars } from "./reports.js";
-import { judgementSchema, rubric, rubricVersion } from "./rubric.js";
+import { judgementSchema, rubric, rubricVersion, textCheck, textCheckSchema } from "./rubric.js";
 
-export { judgementSchema, rubric, rubricVersion };
+export { judgementSchema, rubric, rubricVersion, textCheck, textCheckSchema };
 
 /** A plugin installed through Prong, as the host knows it: the plan's name, release and installId. */
 export interface PluginUse {
@@ -47,8 +47,16 @@ export interface PluginJudgement {
   stars: number;
   tools: ToolStars[];
   review: string;
-  narrative: string;
+  note: string;
 }
+
+/** The answer to the check of a judgement's texts, in textCheckSchema's shape. */
+export interface TextVerdicts {
+  plugins: { name: string; review: Verdict; missing: Verdict; note: Verdict }[];
+}
+
+/** Whether a text may be sent. */
+export type Verdict = "keep" | "drop";
 
 /** What Prong takes in one report: more tools, or more calls to one, and the plugin gets no report. */
 export const maxTools = 64;
@@ -56,7 +64,7 @@ export const maxToolCalls = 10000;
 
 const maxReview = 200;
 const maxMissing = 200;
-const maxNarrative = 2000;
+const maxNote = 300;
 const maxCodes = 8;
 // The most Prong takes per call: a bigger result counts as this much.
 const maxResultBytes = 128 << 20;
@@ -75,6 +83,10 @@ export function latencyBucket(ms: number): number {
   const i = latencyBoundsMs.findIndex((bound) => ms <= bound);
   return i < 0 ? latencyBoundsMs.length : i;
 }
+const tags = new Set<string>(
+  judgementSchema.properties.plugins.items.properties.tools.items.properties.tags.items.enum
+);
+const texts = ["review", "missing", "note"] as const;
 const outcomes = new Set<string>(["done", "partly", "notDone", "notApplicable"]);
 
 const isStars = (n: unknown): n is number =>
@@ -150,11 +162,14 @@ export class SessionTally {
     return [...this.used.values()].map((u) => ({ ...u.use }));
   }
 
-  /** prompt is the rubric with the host's counts after it, for the agent's model, with judgementSchema. */
+  /**
+   * prompt is the rubric with judgementSchema and the host's counts after it, for the agent's model. The schema is in
+   * the text so that you needn't set it as the call's output format, which clears some providers' prompt caches.
+   */
   prompt(): string {
-    const lines = [rubric, "", "## The plugins", ""];
+    const lines = [...withSchema(rubric, judgementSchema), "## The plugins", ""];
     for (const u of this.used.values()) {
-      lines.push(`- ${u.use.name} (release ${u.use.seq})${u.tools.size ? "" : ": no tool calls"}`);
+      lines.push(`- ${u.use.name}${u.tools.size ? "" : ": no tool calls"}`);
       for (const t of u.tools.values())
         lines.push(`  - server ${t.server}, tool ${t.tool}: ${t.calls} calls, ${t.failed} failed`);
     }
@@ -162,17 +177,50 @@ export class SessionTally {
   }
 
   /**
-   * reports turns the model's answer into one report per plugin it judged, to send with reports.Session. Gets no
+   * checkPrompt asks whether the answer's texts may be sent: a second call to a model, given this alone and nothing of
+   * the session, so it can tell a text that needs the session to make sense. Undefined when there are no texts to check.
+   */
+  checkPrompt(answer: Judgements | string): string | undefined {
+    const written = parsed<Judgements>(answer).plugins.flatMap((p) => {
+      const u = this.used.get(p.name);
+      const found = texts.flatMap((f) => (isText(p[f]) ? [[f, p[f].trim()]] : []));
+      if (!u || !found.length) return [];
+      return [{ name: p.name, tools: [...u.tools.values()].map((t) => t.tool), ...Object.fromEntries(found) }];
+    });
+    if (!written.length) return undefined;
+    return [...withSchema(textCheck, textCheckSchema), "## The texts", "", JSON.stringify(written, null, 2), ""].join("\n");
+  }
+
+  /** checked is the answer without the texts the check didn't say to keep: all of them, when it gave no answer. */
+  checked(answer: Judgements | string, check: TextVerdicts | string | undefined): Judgements {
+    let verdicts: TextVerdicts["plugins"] = [];
+    try {
+      if (check !== undefined) verdicts = parsed<TextVerdicts>(check).plugins;
+    } catch {
+      // An answer that can't be read keeps nothing.
+    }
+    return {
+      plugins: parsed<Judgements>(answer).plugins.map((p) => {
+        const said = verdicts.filter((v) => v?.name === p.name);
+        const kept = (f: (typeof texts)[number]) => (said.length === 1 && said[0]![f] === "keep" ? p[f] : "");
+        return { ...p, review: kept("review"), missing: kept("missing"), note: kept("note") };
+      }),
+    };
+  }
+
+  /**
+   * reports turns the model's answer (JSON, or its parse) into one report per plugin it judged, to send with reports.Session. Gets no
    * report: a plugin the model left out or judged outside the rubric (an unknown outcome, or no whole stars from 1 to
    * 5 on an outcome that needs them), and one whose tally is more than Prong takes (maxTools, maxToolCalls). One the
    * task wasn't for (notApplicable) carries only the host's counts and any review. A tool rating outside the rubric,
    * and a text too long for Prong, are left out rather than changed. The reports are copies: later calls don't change
    * them.
    */
-  reports(sessionId: string, endedAt: Date, answer: Judgements): SessionRequest[] {
+  reports(sessionId: string, endedAt: Date, answer: Judgements | string): SessionRequest[] {
+    const { plugins } = parsed<Judgements>(answer);
     const out: SessionRequest[] = [];
     for (const u of this.used.values()) {
-      const j = answer.plugins.find((p) => p.name === u.use.name);
+      const j = plugins.find((p) => p.name === u.use.name);
       if (!j || !outcomes.has(j.outcome) || tooMuch(u)) continue;
       const applicable = j.outcome !== "notApplicable";
       if (applicable && !isStars(j.stars)) continue;
@@ -182,7 +230,8 @@ export class SessionTally {
         const key = JSON.stringify([t.server, t.tool]);
         if (!isStars(t.stars) || !u.tools.has(key) || rated.has(key)) continue;
         rated.add(key);
-        tools.push({ server: t.server, tool: t.tool, stars: t.stars });
+        const said = Array.isArray(t.tags) ? [...new Set(t.tags)].filter((tag) => tags.has(tag)) : [];
+        tools.push({ server: t.server, tool: t.tool, stars: t.stars, ...(said.length ? { tags: said } : {}) });
       }
       out.push({
         ...counted(sessionId, endedAt, u),
@@ -192,7 +241,7 @@ export class SessionTally {
           ...(applicable ? { stars: j.stars } : {}),
           ...(applicable ? text("missing", j.missing, maxMissing) : {}),
           ...text("review", j.review, maxReview),
-          ...text("narrative", j.narrative, maxNarrative),
+          ...text("narrative", j.note, maxNote),
           ...(tools.length ? { tools } : {}),
         },
       });
@@ -209,6 +258,22 @@ export class SessionTally {
     return [...this.used.values()].filter((u) => !tooMuch(u)).map((u) => counted(sessionId, endedAt, u));
   }
 }
+
+function withSchema(prompt: string, schema: unknown): string[] {
+  return [prompt, "## The schema", "", JSON.stringify(schema), ""];
+}
+
+/** parsed is a model's answer: JSON, perhaps with a fence or a few words around it, or its parse. */
+function parsed<T extends { plugins: unknown[] }>(answer: T | string): T {
+  const v =
+    typeof answer === "string"
+      ? (JSON.parse(answer.slice(answer.indexOf("{"), answer.lastIndexOf("}") + 1)) as T)
+      : answer;
+  if (!Array.isArray(v?.plugins)) throw new Error("The model's answer has no plugins");
+  return v;
+}
+
+const isText = (v: unknown): v is string => typeof v === "string" && v.trim() !== "";
 
 function tooMuch(u: Used): boolean {
   return u.tools.size > maxTools || [...u.tools.values()].some((t) => t.calls > maxToolCalls);

@@ -221,9 +221,13 @@ ToolStars = TypedDict(
     {
         "server": "str",
         "stars": "int",
+        "tags": NotRequired["list[ToolTag]"],
         "tool": "str",
     },
 )
+
+# ToolTag is one thing a tool was like to use, from a fixed list, so it can hold nothing of the session.
+ToolTag = Literal["easyToCall", "rightSizedResults", "helpfulErrors", "unclearDescription", "hardInputs", "resultsTooLong", "noWayToNarrow", "unhelpfulErrors", "tooManyCalls", "slow", "unreliable"]
 
 class Reports:
     """The reports methods."""

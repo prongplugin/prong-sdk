@@ -84,10 +84,17 @@ type Options struct {
 	Observe func(ObservedCall)
 	// Review is the optional judgement by your own model. Leave it out and each report carries the host's counts
 	// alone, which Prong adds to the plugin's totals with no stars. Given, it's called once a session ends, from the
-	// goroutine ending it (Tick, Close or Session.End): give your model the session's Prompt, ask for JSON in
-	// JudgementSchema, and return its answer. A plugin it leaves out or judges outside the rubric, and every plugin
-	// when it fails, panics or returns nil, is reported with its counts alone. Telemetry never calls a model itself.
+	// goroutine ending it (Tick, Close or Session.End): give your model the session with the session's Prompt as one
+	// more message, and return its answer, read with ParseJudgements. A plugin it leaves out or judges outside the
+	// rubric, and every plugin when it fails, panics or returns nil, is reported with its counts alone. Telemetry never
+	// calls a model itself.
 	Review func(context.Context, EndedSession) (*Judgements, error)
+	// Check has a model look at the texts Review wrote before anything is sent. Give it the prompt alone, never the
+	// session: it's there to drop a text that says something of the session, and a fresh reader can tell. Return its
+	// answer, read with ParseTextVerdicts. Only the texts it says to keep are sent; when it fails, panics or returns
+	// nil, none are, and the stars and counts still go. It isn't called for a review with no texts. We recommend it
+	// wherever you use Review.
+	Check func(ctx context.Context, prompt string) (*TextVerdicts, error)
 	// Friction is whether each session's reports carry friction evidence (see FrictionLog): the shapes of the calls
 	// to a tool that failed and then worked, or that its schema rejects, with their codes and cleaned messages, never
 	// a value.
@@ -122,6 +129,7 @@ type Telemetry struct {
 	idle     time.Duration
 	observe  func(ObservedCall)
 	review   func(context.Context, EndedSession) (*Judgements, error)
+	check    func(context.Context, string) (*TextVerdicts, error)
 	friction FrictionOptions
 	userSalt string
 	stop     chan struct{}
@@ -146,7 +154,7 @@ func New(opts Options) *Telemetry {
 		panic("telemetry: Options.UserSalt needs at least 16 characters; make one with NewUserSalt")
 	}
 	t := &Telemetry{outbox: outbox.New(opts.Client, opts.Outbox), idle: opts.Idle, observe: opts.Observe,
-		review: opts.Review, friction: opts.Friction, userSalt: opts.UserSalt, sessions: map[string]*state{},
+		review: opts.Review, check: opts.Check, friction: opts.Friction, userSalt: opts.UserSalt, sessions: map[string]*state{},
 		schemas: map[[2]string]map[string]any{}, stop: make(chan struct{}), done: make(chan struct{})}
 	if t.idle <= 0 {
 		t.idle = SessionIdle
@@ -459,7 +467,7 @@ func (t *Telemetry) queue(ctx context.Context, s *state) {
 	if t.review != nil {
 		ended := EndedSession{Key: s.session.Key, ID: s.session.ID, EndedAt: s.lastActive, Plugins: plugins, Friction: n,
 			prompt: s.tally.prompt()}
-		if answer := t.ask(ctx, ended); answer != nil {
+		if answer := t.checkTexts(ctx, &s.tally, t.ask(ctx, ended)); answer != nil {
 			judged = s.tally.reports(s.session.ID, s.lastActive, answer)
 		}
 	}
@@ -491,6 +499,30 @@ func (t *Telemetry) ask(ctx context.Context, s EndedSession) (answer *Judgements
 		return nil
 	}
 	return answer
+}
+
+// checkTexts is the answer with only the texts Check said to keep, or the answer itself when there's no Check.
+func (t *Telemetry) checkTexts(ctx context.Context, ty *tally, answer *Judgements) (kept *Judgements) {
+	if t.check == nil || answer == nil {
+		return answer
+	}
+	defer func() {
+		if recover() != nil {
+			kept = checked(answer, nil)
+		}
+	}()
+	prompt, err := ty.checkPrompt(answer)
+	if err != nil {
+		return checked(answer, nil)
+	}
+	if prompt == "" {
+		return answer
+	}
+	v, err := t.check(ctx, prompt)
+	if err != nil {
+		v = nil
+	}
+	return checked(answer, v)
 }
 
 func (t *Telemetry) enqueue(ctx context.Context, r outbox.Report) {

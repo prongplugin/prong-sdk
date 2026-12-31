@@ -236,9 +236,9 @@ class TelemetryTest(unittest.TestCase):
 
     def test_reviews_judgement_goes_with_the_plugins_it_judged_and_the_rest_carry_their_counts(self):
         async def review(ended):
-            self.assertIn("- acme (release 42)", ended.prompt())
+            self.assertIn("- acme", ended.prompt())
             return {"plugins": [{"name": "acme", "outcome": "done", "stars": 5, "missing": "", "review": "",
-                                 "narrative": "", "tools": []}]}
+                                 "note": "", "tools": []}]}
 
         async def run():
             _, prong, telemetry, _, _ = setup(review=review)
@@ -255,6 +255,47 @@ class TelemetryTest(unittest.TestCase):
             self.assertNotIn("rubric", notes)
 
         asyncio.run(run())
+
+    def test_only_the_texts_the_check_keeps_are_sent_with_the_stars_and_tags_either_way(self):
+        # The check decides what leaves the agent, so a text it drops, leaves out or never answers on must not be sent.
+        written = {"plugins": [{"name": "acme", "outcome": "done", "stars": 4, "missing": "set a contact's photo",
+                                "review": "Finds contacts quickly.", "note": "Drafted the severance letter.",
+                                "tools": [{"server": "acme", "tool": "search", "stars": 3,
+                                           "tags": ["resultsTooLong", "madeUp", "resultsTooLong"]}]}]}
+        judgement = {"outcome": "done", "stars": 4,
+                     "tools": [{"server": "acme", "tool": "search", "stars": 3, "tags": ["resultsTooLong"]}]}
+        keep = {"review": "keep", "missing": "keep", "note": "drop"}
+        kept = {"review": "Finds contacts quickly.", "missing": "set a contact's photo"}
+        asked = []
+
+        async def run(answer, texts):
+            async def review(ended):
+                return "Here it is: " + json.dumps(written)
+
+            async def check(prompt):
+                asked.append(prompt)
+                if isinstance(answer, Exception):
+                    raise answer
+                return answer
+
+            _, prong, telemetry, _, _ = setup(review=review, check=check)
+            session = telemetry.session()
+            session.call(ACME, "search", ok=True)
+            await session.end()
+            await telemetry.tick()
+            self.assertEqual(prong.sessions()[0]["judgement"], {**judgement, **texts})
+
+        for answer, texts in [
+            ("```json\n" + json.dumps({"plugins": [{"name": "acme", **keep}]}) + "\n```", kept),
+            ({"plugins": [{"name": "notes", **keep}]}, {}),
+            ("Keep them all.", {}),
+            (None, {}),
+            (RuntimeError("the model's client"), {}),
+        ]:
+            with self.subTest(answer=answer):
+                asyncio.run(run(answer, texts))
+        self.assertIn("Drafted the severance letter", asked[0])
+        self.assertIn('"search"', asked[0])
 
     def test_close_waits_for_a_review_still_running(self):
         reviewing = asyncio.Event()

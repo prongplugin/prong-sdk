@@ -7,7 +7,9 @@ generated.
     for report in tally.counts("c_1:1", ended_at):
         prong.reports.session(report)
     # Or, with your model's judgement:
-    answer = my_model(tally.prompt(), schema=JUDGEMENT_SCHEMA)
+    answer = my_model(conversation, tally.prompt())
+    if check := tally.check_prompt(answer):
+        answer = tally.checked(answer, my_model(check))  # the texts alone, without the conversation
     for report in tally.reports("c_1:1", ended_at, answer):
         prong.reports.session(report)
 """
@@ -25,16 +27,22 @@ from datetime import datetime, timezone
 from typing import Any
 
 from .reports import SessionRequest, ToolCalls
-from .rubric import JUDGEMENT_SCHEMA, RUBRIC, RUBRIC_VERSION
+from .rubric import JUDGEMENT_SCHEMA, RUBRIC, RUBRIC_VERSION, TEXT_CHECK, TEXT_CHECK_SCHEMA
 
 __all__ = ["JUDGEMENT_SCHEMA", "LATENCY_BOUNDS_MS", "MAX_TOOLS", "MAX_TOOL_CALLS", "RUBRIC", "RUBRIC_VERSION",
+           "TEXT_CHECK", "TEXT_CHECK_SCHEMA",
            "CallResult", "PluginUse", "SessionTally", "latency_bucket", "new_user_salt", "user_hash"]
 
 # What Prong takes in one report: more tools, or more calls to one, and the plugin gets no report.
 MAX_TOOLS = 64
 MAX_TOOL_CALLS = 10000
 
-_MAX = {"missing": 200, "review": 200, "narrative": 2000}
+_MAX = {"missing": 200, "review": 200, "note": 300}
+# What a report calls each text.
+_FIELD = {"note": "narrative"}
+_TAGS = frozenset(
+    JUDGEMENT_SCHEMA["properties"]["plugins"]["items"]["properties"]["tools"]["items"]["properties"]["tags"]["items"]["enum"]
+)
 _CODE = re.compile(r"-?[A-Za-z0-9][A-Za-z0-9._:/-]*")
 # The most Prong takes per call: a bigger result counts as this much.
 _MAX_RESULT_BYTES = 128 << 20
@@ -179,13 +187,43 @@ class SessionTally:
         return [u.use for u in self._used.values()]
 
     def prompt(self) -> str:
-        """The rubric with the host's counts after it, for the agent's model, with JUDGEMENT_SCHEMA."""
-        lines = [RUBRIC, "", "## The plugins", ""]
+        """The rubric with JUDGEMENT_SCHEMA and the host's counts after it, for the agent's model. The schema is in the
+        text so that you needn't set it as the call's output format, which clears some providers' prompt caches."""
+        lines = [*_with_schema(RUBRIC, JUDGEMENT_SCHEMA), "## The plugins", ""]
         for u in self._used.values():
-            lines.append(f"- {u.use.name} (release {u.use.seq}){'' if u.tools else ': no tool calls'}")
+            lines.append(f"- {u.use.name}{'' if u.tools else ': no tool calls'}")
             for t in u.tools.values():
                 lines.append(f"  - server {t['server']}, tool {t['tool']}: {t['calls']} calls, {t['failed']} failed")
         return "\n".join(lines) + "\n"
+
+    def check_prompt(self, answer: dict[str, Any] | str) -> str | None:
+        """Asks whether the answer's texts may be sent: a second call to a model, given this alone and nothing of the
+        session, so it can tell a text that needs the session to make sense. None when there are no texts to check."""
+        written = []
+        for p in _parsed(answer)["plugins"]:
+            u = self._used.get(p.get("name")) if isinstance(p, dict) else None
+            texts = {f: p[f].strip() for f in _MAX if isinstance(p.get(f), str) and p[f].strip()} if u else {}
+            if u and texts:
+                written.append({"name": p["name"], "tools": [t["tool"] for t in u.tools.values()], **texts})
+        if not written:
+            return None
+        return "\n".join([*_with_schema(TEXT_CHECK, TEXT_CHECK_SCHEMA), "## The texts", "",
+                          json.dumps(written, indent=2, ensure_ascii=False), ""])
+
+    def checked(self, answer: dict[str, Any] | str, check: dict[str, Any] | str | None) -> dict[str, Any]:
+        """The answer without the texts the check didn't say to keep: all of them, when it gave no answer."""
+        try:
+            verdicts = [] if check is None else [v for v in _parsed(check)["plugins"] if isinstance(v, dict)]
+        except ValueError:
+            verdicts = []
+        out = []
+        for p in _parsed(answer)["plugins"]:
+            if not isinstance(p, dict):
+                continue
+            said = [v for v in verdicts if v.get("name") == p.get("name")]
+            keep = said[0] if len(said) == 1 else {}
+            out.append({**p, **{f: p.get(f, "") if keep.get(f) == "keep" else "" for f in _MAX}})
+        return {"plugins": out}
 
     def reports(self, session_id: str, ended_at: datetime, answer: dict[str, Any] | str) -> list[SessionRequest]:
         """Turns the model's answer (JSON, or its parse) into one report per plugin it judged, to send with
@@ -194,10 +232,8 @@ class SessionTally:
         (MAX_TOOLS, MAX_TOOL_CALLS). One the task wasn't for (notApplicable) carries only the host's counts and any
         review. A tool rating outside the rubric, and a text too long for Prong, are left out rather than changed. The
         reports are copies: later calls don't change them."""
-        if isinstance(answer, str):
-            answer = json.loads(answer)
         ended = _utc(ended_at)
-        judged = {p.get("name"): p for p in answer.get("plugins", []) if isinstance(p, dict)}
+        judged = {p.get("name"): p for p in _parsed(answer)["plugins"] if isinstance(p, dict)}
         out: list[SessionRequest] = []
         for u in self._used.values():
             j = judged.get(u.use.name)
@@ -216,16 +252,20 @@ class SessionTally:
                 v = j.get(name)
                 v = v.strip() if isinstance(v, str) else ""
                 if v and len(v) <= limit:
-                    judgement[name] = v
-            rated: dict[tuple[str, str], int] = {}
+                    judgement[_FIELD.get(name, name)] = v
+            rated: dict[tuple[str, str], dict[str, Any]] = {}
             for t in j.get("tools", []) if applicable else []:
                 if not isinstance(t, dict):
                     continue
                 key = (t.get("server"), t.get("tool"))
                 if _stars(t.get("stars")) and key in u.tools and key not in rated:
-                    rated[key] = t["stars"]
+                    rated[key] = {"server": key[0], "tool": key[1], "stars": t["stars"]}
+                    said = t.get("tags")
+                    tags = [x for x in dict.fromkeys(said) if x in _TAGS] if _strings(said) else []
+                    if tags:
+                        rated[key]["tags"] = tags
             if rated:
-                judgement["tools"] = [{"server": s, "tool": n, "stars": v} for (s, n), v in rated.items()]
+                judgement["tools"] = list(rated.values())
             report = _counted(session_id, ended, u)
             report["rubric"] = RUBRIC_VERSION
             report["judgement"] = judgement  # type: ignore[typeddict-item]
@@ -238,6 +278,22 @@ class SessionTally:
         Prong takes (MAX_TOOLS, MAX_TOOL_CALLS). The reports are copies: later calls don't change them."""
         ended = _utc(ended_at)
         return [_counted(session_id, ended, u) for u in self._used.values() if not _too_much(u)]
+
+
+def _with_schema(prompt: str, schema: dict[str, Any]) -> list[str]:
+    return [prompt, "## The schema", "", json.dumps(schema, separators=(",", ":")), ""]
+
+
+def _strings(v: Any) -> bool:
+    return isinstance(v, list) and all(isinstance(x, str) for x in v)
+
+
+def _parsed(answer: dict[str, Any] | str) -> dict[str, Any]:
+    """A model's answer: JSON, perhaps with a fence or a few words around it, or its parse."""
+    v = json.loads(answer[answer.find("{") : answer.rfind("}") + 1]) if isinstance(answer, str) else answer
+    if not isinstance(v, dict) or not isinstance(v.get("plugins"), list):
+        raise ValueError("The model's answer has no plugins")
+    return v
 
 
 def _utc(ended_at: datetime) -> str:

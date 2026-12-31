@@ -367,7 +367,7 @@ func TestReviewJudgesTheSessionWithItsFriction(t *testing.T) {
 	review := func(_ context.Context, s telemetry.EndedSession) (*telemetry.Judgements, error) {
 		asked = s
 		return &telemetry.Judgements{Plugins: []telemetry.PluginJudgement{{Name: "acme", Outcome: reports.SessionDone,
-			Stars: 4, Review: " Works after a retry. ", Narrative: strings.Repeat("x", 2001), Tools: []reports.ToolStars{
+			Stars: 4, Review: " Works after a retry. ", Note: strings.Repeat("x", 301), Tools: []reports.ToolStars{
 				{Server: "acme", Tool: "create_invoice", Stars: 3}, {Server: "acme", Tool: "other", Stars: 5}}}}}, nil
 	}
 	tel, p, _, _ := setup(t, telemetry.Options{Review: review})
@@ -377,7 +377,7 @@ func TestReviewJudgesTheSessionWithItsFriction(t *testing.T) {
 	}
 	_ = tel.Close(t.Context())
 	if asked.Friction != 1 || !strings.HasPrefix(asked.Prompt(), telemetry.Rubric) ||
-		!strings.HasSuffix(asked.Prompt(), "- acme (release 42)\n  - server acme, tool create_invoice: 2 calls, 1 failed\n") {
+		!strings.HasSuffix(asked.Prompt(), "- acme\n  - server acme, tool create_invoice: 2 calls, 1 failed\n") {
 		t.Errorf("asked %+v with %q", asked, asked.Prompt())
 	}
 	r := p.sessions()[0]

@@ -40,7 +40,7 @@ class TestSession(unittest.TestCase):
                         "stars": 3,
                         "missing": "set a contact's photo",
                         "review": "  Finds contacts quickly, but can't change a photo.  ",
-                        "narrative": "x" * 2001,
+                        "note": "x" * 301,
                         "tools": [
                             {"server": "acme", "tool": "update_contact", "stars": 2},
                             {"server": "acme", "tool": "update_contact", "stars": 4},
@@ -48,7 +48,7 @@ class TestSession(unittest.TestCase):
                             {"server": "acme", "tool": "delete_contact", "stars": 1},
                         ],
                     },
-                    {"name": "notes", "outcome": "done", "stars": 0, "missing": "", "review": "", "narrative": "", "tools": []},
+                    {"name": "notes", "outcome": "done", "stars": 0, "missing": "", "review": "", "note": "", "tools": []},
                 ]
             }
         )
@@ -117,7 +117,7 @@ class TestSession(unittest.TestCase):
     def test_used_without_a_call(self):
         t = SessionTally()
         t.use(PluginUse("style", 1, "inst_s"))
-        self.assertIn("- style (release 1): no tool calls\n", t.prompt())
+        self.assertIn("- style: no tool calls\n", t.prompt())
         [r] = t.reports("c", datetime.now(timezone.utc), {"plugins": [{"name": "style", "outcome": "done", "stars": 4}]})
         self.assertEqual(r["calls"], [])
 

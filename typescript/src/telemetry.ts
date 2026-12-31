@@ -6,8 +6,8 @@ import type { Client } from "./core.js";
 import { failureMessage, FrictionLog, type ToolSchema } from "./friction.js";
 import { Outbox, type OutboxOptions, type OutboxReport } from "./outbox.js";
 import type { Plan } from "./plan.js";
-import type { InstallRequest, Outcome } from "./reports.js";
-import { type CallResult, type Judgements, type PluginUse, SessionTally } from "./session.js";
+import type { InstallRequest, Outcome, SessionRequest } from "./reports.js";
+import { type CallResult, type Judgements, type PluginUse, SessionTally, type TextVerdicts } from "./session.js";
 
 /**
  * ServerUse is one server of a plugin installed through Prong: the plan's plugin, release and installId, and the
@@ -52,7 +52,7 @@ export interface EndedSession {
   endedAt: Date;
   /** plugins is what the session used. */
   plugins: PluginUse[];
-  /** prompt is the rubric with the host's counts after it, for your model, with judgementSchema. */
+  /** prompt is the rubric with judgementSchema and the host's counts after it, for your model. */
   prompt(): string;
   /**
    * friction is how many pieces of friction evidence the session has: tools that failed and then worked, or that
@@ -75,11 +75,18 @@ export interface TelemetryOptions extends OutboxOptions {
   /**
    * review is the optional judgement by your own model. Leave it out and each report carries the host's counts alone,
    * which Prong adds to the plugin's totals with no stars. Given, it's called once a session ends: give your model the
-   * session with session.prompt(), ask for JSON in judgementSchema, and return its answer. A plugin it leaves out or
-   * judges outside the rubric, and every plugin when it throws or returns undefined, is reported with its counts
-   * alone. Telemetry never calls a model itself.
+   * session with session.prompt() as one more message, and return its answer: the JSON as text, or its parse. A plugin
+   * it leaves out or judges outside the rubric, and every plugin when it throws or returns undefined, is reported with
+   * its counts alone. Telemetry never calls a model itself.
    */
-  review?: (session: EndedSession) => Promise<Judgements | undefined>;
+  review?: (session: EndedSession) => Promise<Judgements | string | undefined>;
+  /**
+   * check has a model look at the texts review wrote before anything is sent. Give it the prompt alone, never the
+   * session: it's there to drop a text that says something of the session, and a fresh reader can tell. Return its
+   * answer, as review does. Only the texts it says to keep are sent; when it throws or returns undefined, none are, and
+   * the stars and counts still go. It isn't called for a review with no texts. We recommend it wherever you use review.
+   */
+  check?: (prompt: string) => Promise<TextVerdicts | string | undefined>;
   /**
    * observe hears each call instrument saw, with what was sent and what came back, in your process. Nothing it sees is
    * sent to Prong. What it throws is ignored.
@@ -167,6 +174,7 @@ export class Telemetry {
   private sessions = new Map<string, State>();
   private idleMs: number;
   private review?: TelemetryOptions["review"];
+  private check?: TelemetryOptions["check"];
   private observe?: TelemetryOptions["observe"];
   private friction?: { messages?: boolean };
   private userSalt?: string;
@@ -179,6 +187,7 @@ export class Telemetry {
     this.outbox = new Outbox(options.client, options);
     this.idleMs = options.idleMs ?? sessionIdle;
     this.review = options.review;
+    this.check = options.check;
     this.observe = options.observe;
     if (options.friction !== false)
       this.friction = typeof options.friction === "object" ? options.friction : {};
@@ -397,10 +406,10 @@ export class Telemetry {
     if (!tally.plugins.length) return;
     const endedAt = new Date(lastActive);
     const evidence = new Map(tally.plugins.map((p) => [p.name, friction?.friction(p) ?? []]));
-    let answer: Judgements | undefined;
+    let judged: SessionRequest[] = [];
     if (this.review)
       try {
-        answer = await this.review({
+        let answer = await this.review({
           key: session.key,
           id: session.id,
           endedAt,
@@ -408,10 +417,12 @@ export class Telemetry {
           prompt: () => tally.prompt(),
           friction: [...evidence.values()].reduce((n, f) => n + f.length, 0),
         });
+        const texts = answer && this.check ? tally.checkPrompt(answer) : undefined;
+        if (answer && texts) answer = tally.checked(answer, await this.checkTexts(texts));
+        if (answer) judged = tally.reports(session.id, endedAt, answer);
       } catch {
-        answer = undefined;
+        // A review that fails, or an answer that can't be read, leaves the counts.
       }
-    const judged = answer ? tally.reports(session.id, endedAt, answer) : [];
     const names = new Set(judged.map((r) => r.name));
     const counted = tally.counts(session.id, endedAt).filter((r) => !names.has(r.name));
     const users = new Map(tally.plugins.map((p) => [p.name, p.user]));
@@ -421,6 +432,14 @@ export class Telemetry {
       const user = users.get(request.name);
       if (user !== undefined && this.userSalt !== undefined) request.user = await userHash(this.userSalt, user);
       await this.enqueue({ kind: "session", request });
+    }
+  }
+
+  private async checkTexts(prompt: string): Promise<TextVerdicts | string | undefined> {
+    try {
+      return await this.check?.(prompt);
+    } catch {
+      return undefined;
     }
   }
 

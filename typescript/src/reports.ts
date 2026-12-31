@@ -270,7 +270,10 @@ export interface Judgement {
   review?: string;
   /** Tools are the agent's stars for each tool it called, by the rubric, matching Calls by server and tool. */
   tools?: ToolStars[];
-  /** Narrative is what the agent tried, for the plugin's developer only, at most 2000 characters, in general terms. */
+  /**
+   * Narrative is what made the plugin easy or hard for an agent to use, for its developer only, at most 2000
+   * characters, in general terms: never what the agent did with it. The clients send the rubric's note here.
+   */
   narrative?: string;
 }
 
@@ -287,7 +290,23 @@ export interface ToolStars {
   server: string;
   tool: string;
   stars: number;
+  /** Tags are what the tool was like to use, by the rubric, each at most once. */
+  tags?: ToolTag[];
 }
+
+/** ToolTag is one thing a tool was like to use, from a fixed list, so it can hold nothing of the session. */
+export type ToolTag =
+  | "easyToCall"
+  | "rightSizedResults"
+  | "helpfulErrors"
+  | "unclearDescription"
+  | "hardInputs"
+  | "resultsTooLong"
+  | "noWayToNarrow"
+  | "unhelpfulErrors"
+  | "tooManyCalls"
+  | "slow"
+  | "unreliable";
 
 /** SessionResponse is what Prong did with the report. */
 export interface SessionResponse {

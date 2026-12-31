@@ -22,8 +22,10 @@ export {
   rubric,
   rubricVersion,
   SessionTally,
+  textCheck,
+  textCheckSchema,
 } from "./session.js";
-export type { CallResult, Judgements, PluginJudgement, PluginUse } from "./session.js";
+export type { CallResult, Judgements, PluginJudgement, PluginUse, TextVerdicts, Verdict } from "./session.js";
 export {
   connectOutcome,
   installRequest,
