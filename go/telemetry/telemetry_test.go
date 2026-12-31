@@ -281,6 +281,32 @@ func TestReportTheStoreRefusesIsOfferedAgain(t *testing.T) {
 	})
 }
 
+// A Tick holds the reports of the sessions it ended until they're queued, where Close can't see them.
+func TestCloseWaitsForARunningTick(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tel, p, _, _ := setup(t, telemetry.Options{Idle: time.Minute,
+			Review: func(context.Context, telemetry.EndedSession) (*telemetry.Judgements, error) {
+				time.Sleep(time.Minute)
+				return nil, nil
+			}})
+		tel.Session("c1").Call(acme, "search", telemetry.CallResult{OK: true})
+		time.Sleep(time.Minute)
+		go func() { _ = tel.Tick(context.Background()) }()
+		synctest.Wait()
+		hurried, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		began := time.Now()
+		_ = tel.Close(hurried)
+		if took := time.Since(began); took > time.Second {
+			t.Errorf("Close took %s, past its context's end", took)
+		}
+		_ = tel.Close(t.Context())
+		if got := p.sessions(); len(got) != 1 {
+			t.Errorf("%d sessions reported when Close returned, want 1", len(got))
+		}
+	})
+}
+
 func TestOutboxRetriesTheSameReportAndDropsWhatProngRefuses(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		tel, p, store, events := setup(t, telemetry.Options{},

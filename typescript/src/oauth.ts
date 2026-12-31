@@ -1,11 +1,12 @@
 // Signing your users in to the servers a plan names, as the MCP TypeScript SDK's OAuthClientProvider: by your client
-// metadata document (CIMD), a client registered once per authorization server (DCR), a pre-registered client, or a
-// client your agent registered itself, with PKCE, the plan's scopes, and access tokens refreshed one at a time per
+// metadata document (CIMD), a client each install registers for itself (DCR), a pre-registered client, or a client
+// your agent registered itself, with PKCE, the plan's scopes, and access tokens refreshed one at a time per
 // install before they expire. What it keeps goes in your OAuthStore. Not generated, and with no dependency on the MCP
 // SDK: oauthProvider gives its OAuthClientProvider by shape.
 
 import {
   type AgentClient,
+  AgentClientError,
   type AgentClients,
   basicAuth,
   clientAuth,
@@ -13,7 +14,7 @@ import {
   withAgentClient,
 } from "./agentclients.js";
 import type { HostClient, SignIn } from "./plan.js";
-import { TokenError, tokenRequest } from "./tokens.js";
+import { errorCode, secure, tokenAnswer, TokenError, tokenRequest } from "./tokens.js";
 
 /** ClientMetadata is what your client says of itself when it registers by DCR (RFC 7591) or in its metadata document. */
 export type ClientMetadata = {
@@ -44,6 +45,11 @@ export type OAuthClientInformation = {
   client_secret_expires_at?: number;
   token_endpoint_auth_method?: string;
   issuer?: string;
+  /**
+   * Supplied is set by setClient: a client the authorization server refuses is forgotten, and another registered, unless
+   * it was supplied.
+   */
+  supplied?: boolean;
 };
 
 /** Adoption is a sign-in made before the install came to Prong, as your own code kept it. */
@@ -97,6 +103,7 @@ export type AuthorizationServerMetadata = {
   token_endpoint_auth_methods_supported?: string[];
   code_challenge_methods_supported?: string[];
   client_id_metadata_document_supported?: boolean;
+  authorization_response_iss_parameter_supported?: boolean;
 };
 
 /** DiscoveryState is where discovery found a server's authorization server, and what both said of themselves. */
@@ -122,10 +129,9 @@ export type InstallAuth = {
 };
 
 /**
- * OAuthStore is where oauthProvider keeps what a sign-in needs between requests and processes: per install, and the
- * clients registered by DCR, per authorization server and redirect URL. Tokens and client secrets are credentials: seal
- * them at rest (encrypt them with a key you hold outside the store), as you would any other. memoryStore is one for
- * tests and samples.
+ * OAuthStore is where oauthProvider keeps what a sign-in needs between requests and processes, per install. Tokens and
+ * client secrets are credentials: seal them at rest (encrypt them with a key you hold outside the store), as you would
+ * any other. memoryStore is one for tests and samples.
  */
 export interface OAuthStore {
   /** get gives what's kept for an install under key, or undefined. */
@@ -133,18 +139,13 @@ export interface OAuthStore {
   /** set keeps value for an install under key; undefined deletes it. */
   set<K extends keyof InstallAuth>(install: string, key: K, value: InstallAuth[K] | undefined): Promise<void>;
   /**
-   * client gives the client registered by DCR with an authorization server, by its URL as discovery found it, for a
-   * redirect URL.
-   */
-  client(issuer: string, redirectUrl: string): Promise<OAuthClientInformation | undefined>;
-  /** setClient keeps the client registered with an authorization server for a redirect URL; undefined deletes it. */
-  setClient(issuer: string, redirectUrl: string, client: OAuthClientInformation | undefined): Promise<void>;
-  /**
    * lock runs fn holding the install's lock, which another call to lock for the same install, in this process or
-   * another, waits for: a refresh runs under it, so that a provider that rotates refresh tokens isn't sent the same
-   * one twice. A mutex does in one process; across processes, a row lock (SELECT … FOR UPDATE) or a lease, with get
-   * and set inside fn reading and writing under it. Where everything the provider does for an install already runs
-   * under such a lock, run fn.
+   * another, waits for. What changes an install's tokens or client runs under it: a refresh, so that a provider that
+   * rotates refresh tokens isn't sent the same one twice, saving a sign-in, and revoking one. The provider never takes
+   * it twice, nor holds it while a user signs in, but a request to the authorization server may run under it. A mutex
+   * does in one process; across processes, a row lock (SELECT … FOR UPDATE) or a lease, with get and set inside fn
+   * reading and writing under it. Where everything the provider does for an install already runs under such a lock, run
+   * fn.
    */
   lock<T>(install: string, fn: () => Promise<T>): Promise<T>;
 }
@@ -155,8 +156,6 @@ export interface OAuthStore {
  */
 export function memoryStore(): OAuthStore {
   const installs = new Map<string, Partial<InstallAuth>>();
-  const clients = new Map<string, OAuthClientInformation>();
-  const clientKey = (issuer: string, redirectUrl: string) => JSON.stringify([issuer, redirectUrl]);
   const locks = new Map<string, Promise<unknown>>();
   return {
     async get(install, key) {
@@ -167,13 +166,6 @@ export function memoryStore(): OAuthStore {
       if (value === undefined) delete kept[key];
       else kept[key] = value;
       installs.set(install, kept);
-    },
-    async client(issuer, redirectUrl) {
-      return clients.get(clientKey(issuer, redirectUrl));
-    },
-    async setClient(issuer, redirectUrl, client) {
-      if (client) clients.set(clientKey(issuer, redirectUrl), client);
-      else clients.delete(clientKey(issuer, redirectUrl));
     },
     lock(install, fn) {
       const run = (locks.get(install) ?? Promise.resolve()).then(() => fn());
@@ -200,7 +192,12 @@ export interface OAuthProviderOptions {
    * before it signs in.
    */
   signIn?: Pick<SignIn, "use" | "clientId" | "scopes" | "hostClient">;
-  /** RedirectUrl is where the authorization server sends the user back to, with the code and state. */
+  /**
+   * RedirectUrl is where the authorization server sends the user back to, with the code and state. Give each plugin its
+   * own, its path ending in the plugin's name, and refuse there a state that's another plugin's: an authorization server
+   * sends a code only to a redirect URL the client registered, so one plugin's sign-in can't then be finished through
+   * another's.
+   */
   redirectUrl: string;
   /**
    * ClientMetadataUrl is your client metadata document's https URL, your client ID wherever you sign in by CIMD. A
@@ -272,10 +269,17 @@ export interface OAuthProvider {
   /**
    * tokens gives the install's tokens, refreshing them first, under the store's lock, when the access token expires
    * within refreshBeforeMs. A refresh the authorization server refuses for good deletes them, so the next request
-   * signs in again; one that fails otherwise leaves them for the server to refuse. Adopted tokens come without their
-   * refresh token, which the MCP SDK would send with the plan's client: refresh and fetch use it with its own.
+   * signs in again. One that fails for another reason (the network, or the authorization server's own trouble) leaves
+   * them, and tokens throws that reason once the access token has expired: the user needn't sign in again, so try later.
+   * They come without their refresh token, which the MCP SDK would use without the lock: refresh and fetch use it.
    */
   tokens(): Promise<OAuthTokens | undefined>;
+  /**
+   * signedIn says whether the install has tokens. Some servers list their tools to anyone and answer 401 only when one is
+   * called, so for a plan whose signIn is oauth, a connection that worked doesn't say its user signed in: check this
+   * before you count the plugin as installed.
+   */
+  signedIn(): Promise<boolean>;
   /**
    * refresh refreshes the install's tokens now, whenever they expire, under the store's lock, and gives the new ones,
    * or undefined when it has none. If another refresh finished while it waited for the lock, it gives that one's
@@ -300,14 +304,18 @@ export interface OAuthProvider {
   /**
    * fetch is the transport's fetch: give it as the transport's fetch option. A challenge that names no scope is given the
    * plan's, so the SDK asks for those rather than everything the server lists, and the scope a challenge asks for is
-   * kept for signInScope. When the server refuses an adopted access token, it refreshes that and tries once more.
+   * kept for signInScope. When the server refuses the access token, it refreshes that and tries once more, throwing why
+   * when that fails for a reason a new sign-in wouldn't mend. When an authorization server refuses a code or a
+   * registration, it throws that (a TokenError for a code), without what the answer said.
    */
   fetch: FetchLike;
   /**
    * verifyState says whether state is the one this install's sign-in was sent with, and forgets it if so: check it at
-   * your redirect URL before finishing the sign-in with the code.
+   * your redirect URL before finishing the sign-in with the code. Give it the iss parameter your redirect URL received,
+   * where there is one (RFC 9207): it throws a SignInError when that isn't the authorization server's the user was sent
+   * to, or is missing though that says it sends it.
    */
-  verifyState(state: string): Promise<boolean>;
+  verifyState(state: string, iss?: string | null): Promise<boolean>;
   /** signInScope is the scope to ask for in a sign-in you start yourself: what the server last asked for, else the plan's. */
   signInScope(): Promise<string | undefined>;
 }
@@ -315,7 +323,7 @@ export interface OAuthProvider {
 /**
  * oauthProvider signs an install in to a server as its plan's signIn says. Give the transport the provider and its
  * fetch; when the server asks for a sign-in, the SDK calls redirectToAuthorization and the transport throws
- * UnauthorizedError. At your redirect URL, check the state with verifyState and finish with the transport's
+ * UnauthorizedError. At your redirect URL, check the state and iss with verifyState and finish with the transport's
  * finishAuth(code).
  *
  *   const provider = oauthProvider({ store, install: `${userId}:${server}`, signIn: plan.servers.acme.signIn,
@@ -337,7 +345,17 @@ export function oauthProvider(options: OAuthProviderOptions): OAuthProvider {
     return client;
   };
 
-  const clientInformation = async (): Promise<OAuthClientInformation | undefined> => {
+  // A client only the customer or your agent can replace.
+  const isSupplied = (client: OAuthClientInformation) =>
+    use === "agentRegistered" || use === "hostClient" || use === "customerRegistered" || !!client.supplied;
+  const keepClient = async (client: OAuthClientInformation) => {
+    if (client.client_secret && !client.issuer)
+      throw new SignInError("A client with a secret needs the issuer it's registered with");
+    await store.lock(install, () => set("client", client));
+  };
+
+  // Called with the install's lock held.
+  const chooseClient = async (): Promise<OAuthClientInformation | undefined> => {
     if (use === "hostClient") throw new SignInError("This agent holds no client for this server's provider");
     const discovery = await get("discovery");
     const issuer = discovery?.authorizationServerUrl;
@@ -374,9 +392,64 @@ export function oauthProvider(options: OAuthProviderOptions): OAuthProvider {
       const tokens = await get("tokens");
       if (!tokens || tokens.client) return pin({ client_id: document, issuer });
     }
-    const cached = await store.client(issuer, options.redirectUrl);
-    if (!cached || (use === "dcr" && cached.client_id === options.clientMetadataUrl)) return undefined;
-    return pin(cached);
+    // The SDK registers one, never one another install registered. The server picks its authorization server, so it can
+    // name one that isn't its own, where the user has approved that client already and would be given a token for this
+    // server unasked.
+    return undefined;
+  };
+
+  // Where the SDK sends what's answered with a credential, by URL.
+  const endpoints = new Map<string, "token" | "registration">();
+  const discovered = (state: DiscoveryState) => {
+    const { token, registration } = endpointsOf(state);
+    endpoints.clear();
+    if (registration) endpoints.set(new URL(registration).href, "registration");
+    endpoints.set(new URL(token).href, "token");
+    return state;
+  };
+
+  /**
+   * refusal is a token endpoint's error, having forgotten the client it was sent if that's what it refused, so that the
+   * next sign-in registers another. Called with the install's lock held.
+   */
+  const refusal = async (error: TokenError, client: OAuthClientInformation | undefined) => {
+    const refused = error.error === "invalid_client" || error.error === "unauthorized_client";
+    if (!refused || !client || isSupplied(client)) return error;
+    const saved = await get("client");
+    // An adopted sign-in's client isn't the one the install signs in with.
+    if (saved?.client_id === client.client_id && !saved.supplied) {
+      await set("client", undefined);
+      // The SDK would go on using it, and the server may have moved.
+      await set("discovery", undefined);
+    }
+    return new TokenError(error.error, error.description, error.status, true);
+  };
+
+  /** ask sends one of the SDK's requests to an endpoint, whose answer the SDK's own errors would quote. */
+  const ask = async (kind: "token" | "registration", url: string, init: RequestInit | undefined) => {
+    const response = await send(url, init);
+    const { status, headers } = response;
+    const text = await response.text();
+    const location = headers.get("location");
+    if (status >= 300 && status < 400 && location) {
+      if (URL.canParse(location, url)) endpoints.set(new URL(location, url).href, kind);
+      return new Response(null, { status, headers: { location } });
+    }
+    if (kind === "registration") {
+      const body = parsed(text);
+      if (status < 200 || status > 299 || typeof body?.client_id !== "string") {
+        const why = errorCode(body?.error) ?? "the authorization server's answer isn't a registration";
+        throw new Error(`Registering a client failed: ${why} (HTTP ${status})`);
+      }
+      return new Response(text, { status, headers });
+    }
+    let refused: TokenError;
+    try {
+      return new Response(JSON.stringify(tokenAnswer(status, text)), { status });
+    } catch (error) {
+      refused = error as TokenError;
+    }
+    throw await store.lock(install, async () => refusal(refused, await get("client")));
   };
 
   const early = options.refreshBeforeMs && options.refreshBeforeMs > 0 ? options.refreshBeforeMs : refreshEarly;
@@ -388,40 +461,44 @@ export function oauthProvider(options: OAuthProviderOptions): OAuthProvider {
     const discovery = await get("discovery");
     const issuer = discovery?.authorizationServerUrl;
     if (!issuer) throw new SignInError("The install has no authorization server to refresh at");
+    const endpoint = endpointsOf(discovery).token;
     if (current.issuer && !sameIssuer(current.issuer, issuer))
       throw new SignInError("The install's tokens are another authorization server's");
+    // The provider's own clientInformation would take the lock again.
+    const client = current.client ?? (await (self === provider ? chooseClient() : self.clientInformation()));
+    if (!client) throw new SignInError("The install has no client to refresh with");
+    const metadata = discovery.authorizationServerMetadata;
+    const form = new URLSearchParams({ grant_type: "refresh_token", refresh_token: current.refresh_token });
+    if (discovery.resourceMetadata?.resource) form.set("resource", discovery.resourceMetadata.resource);
+    const headers = new Headers();
+    if (self.addClientAuthentication) await self.addClientAuthentication(headers, form, endpoint, metadata);
+    else authenticate(client, metadata, headers, form);
+    let t: Awaited<ReturnType<typeof tokenRequest>>;
     try {
-      const client = current.client ?? (await self.clientInformation());
-      if (!client) throw new SignInError("The install has no client to refresh with");
-      const metadata = discovery.authorizationServerMetadata;
-      const endpoint = metadata?.token_endpoint ?? new URL("/token", issuer).href;
-      const form = new URLSearchParams({ grant_type: "refresh_token", refresh_token: current.refresh_token });
-      if (discovery.resourceMetadata?.resource) form.set("resource", discovery.resourceMetadata.resource);
-      const headers = new Headers();
-      if (self.addClientAuthentication) await self.addClientAuthentication(headers, form, endpoint, metadata);
-      else authenticate(client, metadata, headers, form);
-      const t = await tokenRequest(endpoint, Object.fromEntries(headers), form, send);
-      const expiresIn = Number(t.expires_in);
-      const fresh = saving({
-        access_token: t.access_token,
-        token_type: typeof t.token_type === "string" ? t.token_type : "Bearer",
-        ...(expiresIn > 0 && { expires_in: expiresIn }),
-        // An answer without scope means the scope didn't change (RFC 6749 §5.1).
-        ...(typeof t.scope === "string"
-          ? { scope: t.scope }
-          : current.scope !== undefined && { scope: current.scope }),
-        ...(typeof t.id_token === "string" && { id_token: t.id_token }),
-        // A provider that doesn't rotate refresh tokens sends none back, and the one it has stays good.
-        refresh_token: typeof t.refresh_token === "string" && t.refresh_token ? t.refresh_token : current.refresh_token,
-        issuer: current.issuer ?? issuer,
-      });
-      if (current.client) fresh.client = current.client;
-      await set("tokens", fresh);
-      return fresh;
+      t = await tokenRequest(endpoint, Object.fromEntries(headers), form, send);
     } catch (error) {
-      if (error instanceof TokenError && error.reconnect) await set("tokens", undefined);
-      throw error;
+      if (!(error instanceof TokenError)) throw error;
+      const refused = await refusal(error, client);
+      if (refused.reconnect) await set("tokens", undefined);
+      throw refused;
     }
+    const expiresIn = Number(t.expires_in);
+    const fresh = saving({
+      access_token: t.access_token,
+      token_type: typeof t.token_type === "string" ? t.token_type : "Bearer",
+      ...(expiresIn > 0 && { expires_in: expiresIn }),
+      // An answer without scope means the scope didn't change (RFC 6749 §5.1).
+      ...(typeof t.scope === "string"
+        ? { scope: t.scope }
+        : current.scope !== undefined && { scope: current.scope }),
+      ...(typeof t.id_token === "string" && { id_token: t.id_token }),
+      // A provider that doesn't rotate refresh tokens sends none back, and the one it has stays good.
+      refresh_token: typeof t.refresh_token === "string" && t.refresh_token ? t.refresh_token : current.refresh_token,
+      issuer: current.issuer ?? issuer,
+    });
+    if (current.client) fresh.client = current.client;
+    await set("tokens", fresh);
+    return fresh;
   };
   const unsaved = (saved: SavedTokens | undefined): OAuthTokens | undefined => {
     if (!saved) return undefined;
@@ -450,23 +527,19 @@ export function oauthProvider(options: OAuthProviderOptions): OAuthProvider {
       await options.onState?.(state);
       return state;
     },
-    async verifyState(state) {
-      const want = await get("state");
-      if (!want || !equal(want, state)) return false;
-      await set("state", undefined);
-      return true;
+    async verifyState(state, iss) {
+      const known = await store.lock(install, async () => {
+        const want = await get("state");
+        if (!want || !equal(want, state)) return false;
+        await set("state", undefined);
+        return true;
+      });
+      if (known) checkIss(await get("discovery"), iss);
+      return known;
     },
-    clientInformation,
-    async saveClientInformation(client) {
-      await provider.setClient(client);
-      if (client.issuer && (!use || use === "dcr") && client.client_id !== options.clientMetadataUrl)
-        await store.setClient(client.issuer, options.redirectUrl, client);
-    },
-    async setClient(client) {
-      if (client.client_secret && !client.issuer)
-        throw new SignInError("A client with a secret needs the issuer it's registered with");
-      await set("client", client);
-    },
+    clientInformation: () => store.lock(install, chooseClient),
+    saveClientInformation: keepClient,
+    setClient: (client) => keepClient({ ...client, supplied: true }),
     async adopt({ discovery, tokenEndpoint, client, tokens }) {
       const heldId =
         use === "agentRegistered"
@@ -501,6 +574,7 @@ export function oauthProvider(options: OAuthProviderOptions): OAuthProvider {
     },
     async tokens() {
       let saved = await get("tokens");
+      let failed: { error: unknown } | undefined;
       if (saved && due(saved))
         saved = await store.lock(install, async () => {
           const current = await get("tokens");
@@ -508,23 +582,36 @@ export function oauthProvider(options: OAuthProviderOptions): OAuthProvider {
           try {
             return await renew(current);
           } catch (error) {
-            return error instanceof TokenError && error.reconnect ? undefined : current;
+            if (error instanceof TokenError && error.reconnect) return undefined;
+            if (passing(error) && current.expiresAt! <= Date.now()) failed = { error };
+            return current;
           }
         });
-      return unsaved(saved);
+      if (failed) throw failed.error;
+      const tokens = unsaved(saved);
+      delete tokens?.refresh_token;
+      return tokens;
+    },
+    async signedIn() {
+      return !!(await get("tokens"));
     },
     async refresh() {
       const before = await get("tokens");
       if (!before) return undefined;
-      return unsaved(
-        await store.lock(install, async () => {
-          const current = await get("tokens");
-          return current && current.access_token === before.access_token ? renew(current) : current;
-        })
-      );
+      const renewed = await store.lock(install, async () => {
+        const current = await get("tokens");
+        if (!current || current.access_token !== before.access_token) return current;
+        // Thrown in here, it would have a store whose lock is a transaction roll back what renew forgot.
+        return renew(current).catch((error: unknown) => {
+          if (error instanceof TokenError) return error;
+          throw error;
+        });
+      });
+      if (renewed instanceof TokenError) throw renewed;
+      return unsaved(renewed);
     },
     async saveTokens(tokens) {
-      await set("tokens", saving(tokens));
+      await store.lock(install, () => set("tokens", saving(tokens)));
     },
     async redirectToAuthorization(url) {
       await options.redirectToAuthorization(url);
@@ -537,34 +624,44 @@ export function oauthProvider(options: OAuthProviderOptions): OAuthProvider {
       if (!verifier) throw new SignInError("No sign-in is under way for this install");
       return verifier;
     },
-    discoveryState: () => get("discovery"),
-    saveDiscoveryState: (state) => set("discovery", state),
+    async discoveryState() {
+      const state = await get("discovery");
+      return state && discovered(state);
+    },
+    async saveDiscoveryState(state) {
+      await set("discovery", discovered(state));
+    },
     async invalidateCredentials(what) {
       const all = what === "all";
-      if (all || what === "tokens") await set("tokens", undefined);
-      if (all || what === "client") {
-        const client = await get("client");
-        await set("client", undefined);
-        // Left cached, a client the authorization server has forgotten would be offered again at every sign-in.
-        if (
-          client?.issuer &&
-          (await store.client(client.issuer, options.redirectUrl))?.client_id === client.client_id
-        )
-          await store.setClient(client.issuer, options.redirectUrl, undefined);
-      }
-      if (all || what === "verifier") await set("verifier", undefined);
-      if (all || what === "discovery") await set("discovery", undefined);
+      await store.lock(install, async () => {
+        if (all || what === "tokens") await set("tokens", undefined);
+        if (all || what === "client") {
+          const client = await get("client");
+          // The SDK asks for this when a client is refused, and couldn't register one in place of the customer's.
+          if (client && !isSupplied(client)) await set("client", undefined);
+        }
+        if (all || what === "verifier") await set("verifier", undefined);
+        if (all || what === "discovery") await set("discovery", undefined);
+      });
     },
     async fetch(input, init) {
+      const url = input instanceof Request ? input.url : new URL(input).href;
+      const kind = init?.method === "POST" ? endpoints.get(url) : undefined;
+      if (kind) return ask(kind, url, init);
       let response = await send(input, init);
       // A Request's or a stream's body can be sent only once.
       const again = !(input instanceof Request) && !(init?.body instanceof ReadableStream);
       if (response.status === 401 && again) {
         const headers = new Headers(init?.headers);
         const saved = await get("tokens");
-        if (saved?.client && saved.refresh_token && headers.has("authorization")) {
+        if (saved?.refresh_token && headers.has("authorization")) {
           const used = headers.get("authorization") === `Bearer ${saved.access_token}`;
-          const tokens = used ? await provider.refresh().catch(() => undefined) : saved;
+          const tokens = used
+            ? await provider.refresh().catch((error: unknown) => {
+                if (passing(error)) throw error;
+                return undefined;
+              })
+            : saved;
           if (tokens) {
             await response.body?.cancel();
             headers.set("authorization", `Bearer ${tokens.access_token}`);
@@ -625,19 +722,25 @@ export type RevokeOptions = Pick<
 /**
  * revokeTokens revokes an install's grant at the authorization server that issued its tokens (RFC 7009), for an
  * uninstall, and says which outcome to report for it: removed when the authorization server revoked it or there was
- * none, forgotten when it offers no revocation endpoint or didn't say it had. The client's secret is sent only to the
- * authorization server it's registered with. It leaves the store as it was: drop the install's sign-in after it.
+ * none, forgotten when it offers no revocation endpoint, or not an https one, or didn't say it had. The client's secret
+ * is sent only to the authorization server it's registered with. It leaves the store as it was: drop the install's
+ * sign-in after it. It takes the store's lock for the install, so that it isn't revoking a token a refresh is replacing:
+ * don't call it holding that.
  *
  *   const outcome = await revokeTokens({ store, install: `${userId}:${server}`, signIn: plan.servers.acme.signIn });
  */
-export async function revokeTokens(options: RevokeOptions): Promise<"removed" | "forgotten"> {
+export function revokeTokens(options: RevokeOptions): Promise<"removed" | "forgotten"> {
+  return options.store.lock(options.install, () => revoke(options));
+}
+
+async function revoke(options: RevokeOptions): Promise<"removed" | "forgotten"> {
   const { store, install, signIn } = options;
   const tokens = await store.get(install, "tokens");
   if (!tokens) return "removed";
   const discovery = await store.get(install, "discovery");
   const at = discovery?.authorizationServerUrl;
   const endpoint = discovery?.authorizationServerMetadata?.revocation_endpoint;
-  if (!at || !endpoint || (tokens.issuer && !sameIssuer(tokens.issuer, at))) return "forgotten";
+  if (!at || !endpoint || !secure(endpoint) || (tokens.issuer && !sameIssuer(tokens.issuer, at))) return "forgotten";
   let clientId: string | undefined;
   let client: AgentClient | undefined;
   if (signIn?.use === "agentRegistered") {
@@ -681,6 +784,45 @@ export async function revokeTokens(options: RevokeOptions): Promise<"removed" | 
     return response.ok ? "removed" : "forgotten";
   } catch {
     return "forgotten";
+  }
+}
+
+/** passing says a refresh failed for a reason that isn't the sign-in's, so it may work later. */
+function passing(error: unknown) {
+  if (error instanceof TokenError) return error.status >= 500 || error.status === 429;
+  return !(error instanceof SignInError || error instanceof AgentClientError);
+}
+
+/** endpointsOf is where the SDK sends its requests, refusing any endpoint a credential would reach in the clear. */
+function endpointsOf({ authorizationServerUrl: at, authorizationServerMetadata: metadata }: DiscoveryState) {
+  const token = metadata?.token_endpoint ?? new URL("/token", at).href;
+  const registration = metadata ? metadata.registration_endpoint : new URL("/register", at).href;
+  for (const endpoint of [at, metadata?.authorization_endpoint, token, registration])
+    if (endpoint && !secure(endpoint))
+      throw new SignInError(`The authorization server's endpoint ${endpoint} isn't https`);
+  return { token, registration };
+}
+
+/**
+ * checkIss checks the authorization response's iss (RFC 9207) against where discovery found the authorization server,
+ * not the issuer its metadata names, which nothing has checked: a server could name one that isn't its own.
+ */
+function checkIss(discovery: DiscoveryState | undefined, iss: string | null | undefined) {
+  if (iss) {
+    if (!discovery || !sameIssuer(iss, discovery.authorizationServerUrl))
+      throw new SignInError(
+        `The authorization response is from ${iss}, not ${discovery?.authorizationServerUrl ?? "a sign-in under way"}`
+      );
+  } else if (discovery?.authorizationServerMetadata?.authorization_response_iss_parameter_supported)
+    throw new SignInError("The authorization response has no iss, which its server says it sends");
+}
+
+function parsed(text: string): Record<string, unknown> | undefined {
+  try {
+    const value: unknown = JSON.parse(text);
+    return value && typeof value === "object" ? (value as Record<string, unknown>) : undefined;
+  } catch {
+    return undefined;
   }
 }
 

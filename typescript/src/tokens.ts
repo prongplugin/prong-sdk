@@ -36,7 +36,9 @@ export interface Tokens {
  */
 export class TokenError extends Error {
   override name = "TokenError";
+  /** Error is the OAuth error the endpoint gave, or http_ and its status where it gave none that's well formed. */
   readonly error: string;
+  /** Description is this client's own, never the endpoint's, whose answer can hold a credential. */
   readonly description: string | undefined;
   readonly status: number;
   readonly reconnect: boolean;
@@ -117,6 +119,8 @@ export function authorizationUrl(req: {
   resource?: string;
 }): string {
   if (!req.server.authorization_endpoint) throw new AgentClientError("the metadata names no authorization endpoint");
+  if (!secure(req.server.authorization_endpoint))
+    throw new AgentClientError(`the authorization endpoint isn't https: ${req.server.authorization_endpoint}`);
   const u = new URL(req.server.authorization_endpoint);
   const q = {
     response_type: "code",
@@ -205,7 +209,11 @@ export async function tokenRequest(
   };
   // Never follow a redirect: it would carry the secret somewhere else.
   const r = await fetcher(endpoint, { method: "POST", headers, body: form, redirect: "error" });
-  const text = await r.text();
+  return tokenAnswer(r.status, await r.text());
+}
+
+/** tokenAnswer is the token in a token endpoint's answer, as the provider put it, or throws its refusal as a TokenError. */
+export function tokenAnswer(status: number, text: string): Record<string, unknown> & { access_token: string } {
   let body: Record<string, unknown>;
   try {
     const parsed: unknown = JSON.parse(text);
@@ -215,19 +223,33 @@ export async function tokenRequest(
     body = Object.fromEntries(new URLSearchParams(text));
   }
   // GitHub sends its errors with 200, and Slack says {"ok": false, "error": ...}.
-  const error = typeof body.error === "string" ? body.error : body.ok === false ? "unknown_error" : undefined;
-  if (error || !r.ok) {
-    const code = error ?? `http_${r.status}`;
-    const description = typeof body.error_description === "string" ? body.error_description : undefined;
-    throw new TokenError(code, description, r.status, goneGrants.has(code));
+  const failed = status < 200 || status > 299;
+  if (failed || (typeof body.error === "string" && body.error) || body.ok === false) {
+    const code = errorCode(body.error) ?? (failed ? `http_${status}` : "unknown_error");
+    throw new TokenError(code, undefined, status, goneGrants.has(code));
   }
   // Slack's oauth.v2.access puts the bot's token at the top and the user's under authed_user; its oauth.v2.user.access
   // puts the user's at the top. The user's is the one an install signs in with.
   const user = body.authed_user as Record<string, unknown> | undefined;
   const t = user && typeof user.access_token === "string" ? user : body;
   if (typeof t.access_token !== "string" || !t.access_token)
-    throw new TokenError("no_access_token", "the token endpoint answered without an access token", r.status, false);
+    throw new TokenError("no_access_token", "the token endpoint answered without an access token", status, false);
   return t as Record<string, unknown> & { access_token: string };
+}
+
+/** errorCode is value if it's a well-formed OAuth error code, not some other part of an answer. */
+export function errorCode(value: unknown): string | undefined {
+  return typeof value === "string" && /^[A-Za-z0-9_.-]{1,64}$/.test(value) ? value : undefined;
+}
+
+/** secure says an endpoint can be sent a token or a secret: it's https, or on this machine. */
+export function secure(endpoint: string): boolean {
+  if (!URL.canParse(endpoint)) return false;
+  const { protocol, hostname } = new URL(endpoint);
+  return (
+    protocol === "https:" ||
+    (protocol === "http:" && (hostname === "localhost" || hostname === "[::1]" || /^127(\.\d+){3}$/.test(hostname)))
+  );
 }
 
 function same(issuer: string) {

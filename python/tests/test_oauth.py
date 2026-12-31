@@ -4,17 +4,23 @@ import asyncio
 import base64
 import hashlib
 import json
+import logging
 import time
+import traceback
 import unittest
+from contextlib import asynccontextmanager
 from urllib.parse import parse_qs, unquote_plus, urlparse
 
 try:
     import httpx2
+    from mcp.client.auth import OAuthFlowError
+    from mcp.shared.auth import OAuthToken
 
-    from prong.oauth import SignInError, memory_store, oauth_provider, revoke_tokens
+    from prong.oauth import MemoryOAuthStore, SignInError, memory_store, oauth_provider, revoke_tokens
     from prong.tokens import TokenError
 except ImportError:
     httpx2 = None
+    MemoryOAuthStore = object
 
 SERVER = "https://mcp.example/mcp"
 DOCUMENT = "https://agent.example/oauth/client.json"
@@ -37,9 +43,14 @@ class AuthorizationServer:
         self.refreshing = None
         self.secrets = []
         self.revoked = []
+        # What a path answers instead, and what the metadata says besides.
+        self.answers = {}
+        self.metadata = {}
 
     async def handle(self, request):
         url = request.url
+        if url.path in self.answers:
+            return httpx2.Response(self.answers[url.path][0], json=self.answers[url.path][1])
         if str(url) == SERVER:
             if request.headers.get("authorization", "").startswith("Bearer access-"):
                 return httpx2.Response(200, json={"ok": True})
@@ -59,6 +70,7 @@ class AuthorizationServer:
                 "code_challenge_methods_supported": ["S256"],
                 "token_endpoint_auth_methods_supported": ["client_secret_post" if self.confidential else "none"],
                 **({"client_id_metadata_document_supported": True} if self.cimd else {}),
+                **self.metadata,
             })
         if url.path == "/register":
             self.registrations += 1
@@ -118,18 +130,34 @@ class Moving:
         return await server.handle(request)
 
 
-def provider(store, auth_server, install, sign_in, redirect_url="http://127.0.0.1:8765/callback", **options):
+class Transactional(MemoryOAuthStore):
+    """A store whose lock is a transaction: what raises inside it undoes what it wrote."""
+
+    @asynccontextmanager
+    async def lock(self, install):
+        async with super().lock(install):
+            before = dict(self._installs.get(install, {}))
+            try:
+                yield
+            except BaseException:
+                self._installs[install] = before
+                raise
+
+
+def provider(store, auth_server, install, sign_in, **options):
     """A provider whose user signs in at once: redirect_to_authorization stands in for the user's browser and the
-    redirect URL both. A user who abandons (p.abandon) comes back without a code."""
+    redirect URL both. A user who abandons (p.abandon) comes back without a code, and one with an iss (p.iss) with
+    that."""
     sent = []
 
     async def redirect(url):
         sent.append(url)
         query = parse_qs(urlparse(url).query)
         auth_server.challenge = query["code_challenge"][0]
-        assert await p.finish(query["state"][0], None if getattr(p, "abandon", False) else "code")
+        assert await p.finish(query["state"][0], None if getattr(p, "abandon", False) else "code",
+                              getattr(p, "iss", None))
 
-    p = oauth_provider(SERVER, store, install, sign_in=sign_in, redirect_url=redirect_url,
+    p = oauth_provider(SERVER, store, install, sign_in=sign_in, redirect_url="http://127.0.0.1:8765/callback",
                        client_metadata_url=DOCUMENT, client_metadata={"client_name": "Test agent"},
                        redirect_to_authorization=redirect, **options)
     return p, sent
@@ -142,23 +170,168 @@ async def get(p, auth_server):
 
 @unittest.skipIf(httpx2 is None, "the MCP Python SDK isn't installed")
 class OAuthProviderTest(unittest.TestCase):
-    def test_dcr_registers_once_per_authorization_server_and_redirect_url_and_asks_for_the_plans_scopes_with_pkce(self):
+    def test_each_install_registers_its_own_client_and_asks_for_the_plans_scopes_with_pkce(self):
         async def run():
             auth_server, store = AuthorizationServer(), memory_store()
-            for install in ("first", "second"):
+            for n, install in enumerate(("first", "second", "first"), 1):
                 p, sent = provider(store, auth_server, install, {"use": "dcr", "scopes": ["read"]})
+                self.assertFalse(await p.signed_in())
                 self.assertEqual((await get(p, auth_server)).status_code, 200)
+                self.assertTrue(await p.signed_in())
                 query = parse_qs(urlparse(sent[-1]).query)
-                self.assertEqual(query["client_id"], ["registered-1"])
+                # The third sign-in is the first install's again, with the client it registered.
+                self.assertEqual(query["client_id"], [f"registered-{1 if n == 3 else n}"])
                 self.assertEqual(query["scope"], ["read"])
                 self.assertEqual(query["code_challenge_method"], ["S256"])
-                self.assertEqual((await p.tokens())["access_token"], "access-0")
-            self.assertEqual(auth_server.registrations, 1)
-            p, sent = provider(store, auth_server, "third", {"use": "dcr"}, "http://127.0.0.1:9999/callback")
-            await get(p, auth_server)
-            self.assertEqual(parse_qs(urlparse(sent[-1]).query)["client_id"], ["registered-2"])
+                await p.invalidate("tokens")
+            self.assertEqual(auth_server.registrations, 2)
 
         asyncio.run(run())
+
+    def test_iss_must_be_the_authorization_servers(self):
+        async def run(metadata, iss, taken):
+            auth_server, store = AuthorizationServer(), memory_store()
+            if metadata is None:
+                auth_server.answers["/.well-known/oauth-authorization-server"] = (404, {})
+                auth_server.answers["/.well-known/openid-configuration"] = (404, {})
+            else:
+                auth_server.metadata = metadata
+            p, _ = provider(store, auth_server, "install", {"use": "dcr"})
+            p.iss = iss
+            if taken:
+                self.assertEqual((await get(p, auth_server)).status_code, 200)
+            else:
+                with self.assertRaises(OAuthFlowError):
+                    await get(p, auth_server)
+            self.assertEqual(await p.signed_in(), taken)
+
+        says = {"authorization_response_iss_parameter_supported": True}
+        with self.assertLogs("mcp.client.auth", "ERROR"):
+            for metadata, iss, taken in ((says, None, False), ({}, "https://evil.example", False),
+                                         (None, "https://evil.example", False), (None, "https://as.example", True)):
+                with self.subTest(metadata=metadata, iss=iss):
+                    asyncio.run(run(metadata, iss, taken))
+
+    def test_nothing_goes_to_an_endpoint_that_isnt_https(self):
+        async def run(endpoint, path):
+            auth_server, store = AuthorizationServer(), memory_store()
+            auth_server.metadata = {endpoint: f"http://as.example{path}"}
+            p, sent = provider(store, auth_server, "install", {"use": "dcr"})
+            asked = []
+
+            async def handle(request):
+                asked.append(str(request.url))
+                return await auth_server.handle(request)
+
+            with self.assertRaisesRegex(SignInError, "isn't https"):
+                async with httpx2.AsyncClient(transport=httpx2.MockTransport(handle), auth=p) as http:
+                    await http.get(SERVER)
+            self.assertFalse([u for u in asked + sent if u.startswith("http:")])
+
+        for endpoint, path in (("authorization_endpoint", "/authorize"), ("token_endpoint", "/token"),
+                               ("registration_endpoint", "/register")):
+            with self.subTest(endpoint=endpoint):
+                asyncio.run(run(endpoint, path))
+
+    def test_errors_and_logs_quote_no_answer(self):
+        async def run(path, status, body, says):
+            auth_server = AuthorizationServer()
+            auth_server.answers[path] = (status, body)
+            p, _ = provider(memory_store(), auth_server, "install", {"use": "dcr"})
+            with self.assertLogs("mcp", "DEBUG") as logs, self.assertRaises(OAuthFlowError) as failed:
+                logging.getLogger("mcp").debug("assertLogs fails on no logs at all")
+                await get(p, auth_server)
+            self.assertIn(says, str(failed.exception))
+            told = "".join(traceback.format_exception(failed.exception)) + "".join(logs.output)
+            self.assertNotIn("s3cret", told)
+
+        for path in ("/register", "/token"):
+            for status, body, says in ((400, {"error": "invalid_request", "error_description": "s3cret"},
+                                        "invalid_request (HTTP 400)"),
+                                       (400, {"error": "s3cret s3cret"}, "(HTTP 400)"),
+                                       (200, {"client_secret": "s3cret", "access_token": ["s3cret"]}, "(HTTP 200)")):
+                with self.subTest(path=path, status=status, body=body):
+                    asyncio.run(run(path, status, body, says))
+
+    def test_a_refresh_that_may_work_later_says_so_once_the_token_has_expired(self):
+        async def run():
+            auth_server, store = AuthorizationServer(), memory_store()
+            p, sent = provider(store, auth_server, "install", {"use": "dcr"})
+            await get(p, auth_server)
+            tokens = await store.get("install", "tokens")
+            auth_server.answers["/token"] = (503, {})
+            await store.set("install", "tokens", {**tokens, "expires_at": time.time() + 30})
+            self.assertEqual((await get(p, auth_server)).status_code, 200)
+
+            await store.set("install", "tokens", {**tokens, "expires_at": time.time() - 1})
+            with self.assertRaises(TokenError) as failed:
+                await get(p, auth_server)
+            self.assertEqual((failed.exception.status, failed.exception.reconnect), (503, False))
+            self.assertTrue(await p.signed_in())
+            self.assertEqual(len(sent), 1)
+
+        asyncio.run(run())
+
+    def test_a_refused_client_is_forgotten_unless_it_was_supplied(self):
+        async def run(sign_in, supplied, at):
+            auth_server, store = AuthorizationServer(), Transactional()
+            p, sent = provider(store, auth_server, "install", sign_in)
+            if supplied and sign_in["use"] == "customerRegistered":
+                # As one saved before clients were marked as supplied.
+                await store.set("install", "client", {"client_id": "theirs"})
+            elif supplied:
+                await p.set_client({"client_id": "theirs"})
+            if at == "refresh":
+                await get(p, auth_server)
+            auth_server.answers["/token"] = (401, {"error": "invalid_client"})
+            async with httpx2.AsyncClient(transport=httpx2.MockTransport(auth_server.handle)) as http:
+                if at == "refresh":
+                    with self.assertRaises(TokenError) as refused:
+                        await p.refresh(http)
+                    self.assertEqual(refused.exception.reconnect, not supplied)
+                    self.assertEqual(await p.signed_in(), supplied)
+                else:
+                    with self.assertRaises(OAuthFlowError):
+                        await get(p, auth_server)
+            self.assertEqual(await store.get("install", "client") is not None, supplied)
+            del auth_server.answers["/token"]
+            await store.set("install", "tokens", None)
+            p, sent = provider(store, auth_server, "install", sign_in)
+            await get(p, auth_server)
+            self.assertEqual(parse_qs(urlparse(sent[-1]).query)["client_id"],
+                             ["theirs" if supplied else "registered-2"])
+
+        for sign_in, supplied in (({"use": "dcr"}, False), ({"use": "dcr"}, True), ({"use": "customerRegistered"}, True)):
+            for at in ("refresh", "exchange"):
+                with self.subTest(use=sign_in["use"], supplied=supplied, at=at):
+                    asyncio.run(run(sign_in, supplied, at))
+
+    def test_a_sign_in_and_a_revocation_wait_for_a_refresh(self):
+        async def run(act):
+            auth_server, store = AuthorizationServer(), memory_store()
+            p, _ = provider(store, auth_server, "install", {"use": "dcr"})
+            await get(p, auth_server)
+            async with httpx2.AsyncClient(transport=httpx2.MockTransport(auth_server.handle)) as http:
+                auth_server.refreshing = asyncio.Event()
+                refresh = asyncio.create_task(p.refresh(http))
+                await asyncio.sleep(0.05)
+                acting = asyncio.create_task(act(p, store, http))
+                await asyncio.sleep(0.05)
+                self.assertFalse(acting.done())
+                self.assertEqual(auth_server.revoked, [])
+                auth_server.refreshing.set()
+                await refresh
+                await acting
+            return auth_server, await store.get("install", "tokens")
+
+        async def saves(p, store, http):
+            await p._save_tokens(OAuthToken(access_token="signed-in"))
+
+        async def revokes(p, store, http):
+            await revoke_tokens(store, "install", http_client=http)
+
+        self.assertEqual(asyncio.run(run(saves))[1]["access_token"], "signed-in")
+        self.assertEqual(asyncio.run(run(revokes))[0].revoked, ["refresh-1"])
 
     def test_cimd_offers_the_document_where_taken_and_fails_where_not(self):
         async def run():
@@ -353,6 +526,10 @@ class OAuthProviderTest(unittest.TestCase):
             async with httpx2.AsyncClient(transport=httpx2.MockTransport(server.handle)) as http:
                 self.assertEqual(await revoke_tokens(store, "install", sign_in={"use": "dcr"}, http_client=http),
                                  "removed")
+                discovery = await store.get("install", "discovery")
+                discovery["authorization_server_metadata"]["revocation_endpoint"] = "http://a.example/revoke"
+                await store.set("install", "discovery", discovery)
+                self.assertEqual(await revoke_tokens(store, "install", http_client=http), "forgotten")
             self.assertEqual((server.a.revoked, server.a.secrets[-1]), (["a.example/refresh-0"], "secret-a.example-1"))
 
         asyncio.run(run())

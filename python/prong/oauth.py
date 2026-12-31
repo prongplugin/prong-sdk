@@ -1,11 +1,11 @@
 """Signing your users in to the servers a plan names, as the MCP Python SDK's OAuth provider: by your client metadata
-document (CIMD), a client registered once per authorization server (DCR), a pre-registered client, or a client your
-agent registered itself, with PKCE, the plan's scopes, and access tokens refreshed one at a time per install before
+document (CIMD), a client each install registers for itself (DCR), a pre-registered client, or a client your agent
+registered itself, with PKCE, the plan's scopes, and access tokens refreshed one at a time per install before
 they expire. What it keeps goes in your OAuthStore. Not generated; it needs the MCP SDK: pip install "prong[mcp]".
 
     provider = oauth_provider(
         url, store, f"{user_id}:{server}", sign_in=plan["servers"][server]["signIn"],
-        redirect_url="https://agent.example/oauth/callback",
+        redirect_url=f"https://agent.example/oauth/callback/{plan['plugin']}",
         client_metadata_url="https://agent.example/oauth/client.json",
         client_metadata={"client_name": "My agent"},
         redirect_to_authorization=send_user_to,
@@ -30,13 +30,15 @@ from urllib.parse import parse_qs, urlencode, urljoin, urlparse
 try:
     import anyio
     import httpx2
-    from mcp.client.auth import OAuthClientProvider
+    from mcp.client.auth import OAuthClientProvider, OAuthRegistrationError, OAuthTokenError
+    from mcp.client.auth.oauth2 import check_registration_usable
     from mcp.client.auth.utils import (
         build_oauth_authorization_server_metadata_discovery_urls,
         build_protected_resource_metadata_discovery_urls,
         create_oauth_metadata_request,
         handle_auth_metadata_response,
         handle_protected_resource_response,
+        handle_registration_response,
         validate_metadata_issuer,
     )
     from mcp.shared.auth import AuthorizationCodeResult, OAuthClientInformationFull, OAuthClientMetadata, OAuthToken
@@ -46,7 +48,7 @@ except ImportError as e:  # pragma: no cover - only without the extra
 from .agentclients import (AgentClient, AgentClients, _client_auth, _same, agent_client_auth, basic_auth,
                            revocation_credentials)
 from .plan import HostClient, SignIn
-from .tokens import TokenError, _answer
+from .tokens import TokenError, _answer, _error_code, _secure
 
 __all__ = ["REFRESH_EARLY", "ClientMetadata", "DiscoveryState", "HostClients", "InstallAuth", "InstallKey",
            "MemoryOAuthStore", "OAuthClientInformation", "OAuthProvider", "OAuthStore", "OAuthTokens", "SavedTokens",
@@ -78,7 +80,9 @@ class ClientMetadata(TypedDict, total=False):
 class OAuthClientInformation(TypedDict):
     """A client an install signs in with: its ID, its secret where it has one, and the authorization server it's
     registered with (issuer, as the SDK stamps it), with whatever else its registration said. A client is used only
-    with its issuer's authorization server; one without an issuer only if it has no secret."""""
+    with its issuer's authorization server; one without an issuer only if it has no secret. supplied is set by
+    set_client: a client the authorization server refuses is forgotten, and another registered, unless it was
+    supplied."""
 
     client_id: str
     client_secret: NotRequired[str]
@@ -86,6 +90,7 @@ class OAuthClientInformation(TypedDict):
     client_secret_expires_at: NotRequired[int]
     token_endpoint_auth_method: NotRequired[str]
     issuer: NotRequired[str]
+    supplied: NotRequired[bool]
 
 
 class OAuthTokens(TypedDict):
@@ -133,10 +138,9 @@ InstallKey = Literal["client", "tokens", "discovery", "challenge_scope"]
 
 
 class OAuthStore(Protocol):
-    """Where the provider keeps what a sign-in needs between requests and processes: per install, and the clients
-    registered by DCR, per authorization server and redirect URL. Values are JSON-ready dicts and strings. Tokens and
-    client secrets are credentials: seal them at rest (encrypt them with a key you hold outside the store), as you would
-    any other. MemoryOAuthStore is one for tests and samples."""
+    """Where the provider keeps what a sign-in needs between requests and processes, per install. Values are JSON-ready
+    dicts and strings. Tokens and client secrets are credentials: seal them at rest (encrypt them with a key you hold
+    outside the store), as you would any other. MemoryOAuthStore is one for tests and samples."""
 
     async def get(self, install: str, key: InstallKey) -> Any:
         """What's kept for an install under key (InstallAuth says what each holds), or None."""
@@ -146,20 +150,14 @@ class OAuthStore(Protocol):
         """Keeps value for an install under key; None deletes it."""
         ...
 
-    async def client(self, issuer: str, redirect_url: str) -> OAuthClientInformation | None:
-        """The client registered by DCR with an authorization server, by its URL, for a redirect URL."""
-        ...
-
-    async def set_client(self, issuer: str, redirect_url: str, client: OAuthClientInformation | None) -> None:
-        """Keeps the client registered with an authorization server for a redirect URL; None deletes it."""
-        ...
-
     def lock(self, install: str) -> AbstractAsyncContextManager[None]:
-        """Holds the install's lock, which another lock for the same install, in this process or another, waits for:
-        a refresh runs under it, so that a provider that rotates refresh tokens isn't sent the same one twice. An
-        anyio.Lock does in one process; across processes, a row lock (SELECT ... FOR UPDATE) or a lease, with get and
-        set inside it reading and writing under it. Where everything the provider does for an install already runs
-        under such a lock, a context manager that does nothing."""
+        """Holds the install's lock, which another lock for the same install, in this process or another, waits for.
+        What changes an install's tokens or client runs under it: a refresh, so that a provider that rotates refresh
+        tokens isn't sent the same one twice, saving a sign-in, and revoking one. The provider never takes it twice,
+        nor holds it while a user signs in, but a request to the authorization server may run under it. An anyio.Lock
+        does in one process; across processes, a row lock (SELECT ... FOR UPDATE) or a lease, with get and set inside
+        it reading and writing under it. Where everything the provider does for an install already runs under such a
+        lock, a context manager that does nothing."""
         ...
 
 
@@ -169,7 +167,6 @@ class MemoryOAuthStore:
 
     def __init__(self) -> None:
         self._installs: dict[str, dict[str, Any]] = {}
-        self._clients: dict[tuple[str, str], OAuthClientInformation] = {}
         self._locks: dict[str, anyio.Lock] = {}
 
     async def get(self, install: str, key: InstallKey) -> Any:
@@ -181,15 +178,6 @@ class MemoryOAuthStore:
             kept.pop(key, None)
         else:
             kept[key] = value
-
-    async def client(self, issuer: str, redirect_url: str) -> OAuthClientInformation | None:
-        return self._clients.get((issuer, redirect_url))
-
-    async def set_client(self, issuer: str, redirect_url: str, client: OAuthClientInformation | None) -> None:
-        if client is None:
-            self._clients.pop((issuer, redirect_url), None)
-        else:
-            self._clients[(issuer, redirect_url)] = client
 
     @asynccontextmanager
     async def lock(self, install: str) -> AsyncIterator[None]:
@@ -247,7 +235,11 @@ def oauth_provider(
     where it doesn't. For customerRegistered, give the install the customer's client with set_client before it signs
     in.
 
-    redirect_url is where the authorization server sends the user back to, with the code and state.
+    redirect_url is where the authorization server sends the user back to, with the code and state. Give each plugin its
+    own, its path ending in the plugin's name, and refuse there a state that's another plugin's: an authorization server
+    sends a code only to a redirect URL the client registered, so one plugin's sign-in can't then be finished through
+    another's.
+
     client_metadata_url is your client metadata document's https URL, your client ID wherever you sign in by CIMD. A
     command-line agent with no https URL to serve one from has none: it registers by DCR instead, so give it a plan's
     signIn with use "dcr" in place of "cimd".
@@ -279,12 +271,20 @@ async def revoke_tokens(
 ) -> Literal["removed", "forgotten"]:
     """Revokes an install's grant at the authorization server that issued its tokens (RFC 7009), for an uninstall, and
     says which outcome to report for it: removed when the authorization server revoked it or there was none, forgotten
-    when it offers no revocation endpoint or didn't say it had. The client's secret is sent only to the authorization
-    server it's registered with. sign_in, agent_clients and host_clients find the client as for oauth_provider. It
-    leaves the store as it was: drop the install's sign-in after it.
+    when it offers no revocation endpoint, or not an https one, or didn't say it had. The client's secret is sent only
+    to the authorization server it's registered with. sign_in, agent_clients and host_clients find the client as for
+    oauth_provider. It leaves the store as it was: drop the install's sign-in after it. It takes the store's lock for
+    the install, so that it isn't revoking a token a refresh is replacing: don't call it holding that.
 
         outcome = await revoke_tokens(store, f"{user_id}:{server}", sign_in=plan["servers"][server]["signIn"])
     """
+    async with store.lock(install):
+        return await _revoke(store, install, sign_in or {}, agent_clients, host_clients, http_client)
+
+
+async def _revoke(store: OAuthStore, install: str, sign_in: Mapping[str, Any], agent_clients: AgentClients | None,
+                  host_clients: HostClients | None,
+                  http_client: httpx2.AsyncClient | None) -> Literal["removed", "forgotten"]:
     tokens = await store.get(install, "tokens")
     if not tokens:
         return "removed"
@@ -292,9 +292,8 @@ async def revoke_tokens(
     at = discovery.get("authorization_server_url")
     metadata = discovery.get("authorization_server_metadata") or {}
     endpoint = metadata.get("revocation_endpoint")
-    if not at or not endpoint or (tokens.get("issuer") and not _same(tokens["issuer"], at)):
+    if not at or not endpoint or not _secure(endpoint) or (tokens.get("issuer") and not _same(tokens["issuer"], at)):
         return "forgotten"
-    sign_in = sign_in or {}
     client_id: str | None = None
     client: AgentClient | None = None
     match sign_in.get("use"):
@@ -324,7 +323,8 @@ async def revoke_tokens(
             "token_type_hint": "refresh_token" if refresh else "access_token"}
     http = http_client or httpx2.AsyncClient(timeout=10)
     try:
-        response = await http.post(endpoint, headers=headers, data=form)
+        # A redirect would take the token, and maybe the secret, somewhere the metadata didn't name.
+        response = await http.post(endpoint, headers=headers, data=form, follow_redirects=False)
         return "removed" if response.is_success else "forgotten"
     except httpx2.HTTPError:
         return "forgotten"
@@ -339,9 +339,11 @@ class OAuthProvider(httpx2.Auth):
 
     Before each request it refreshes the install's access token when it expires within refresh_before, under the
     store's lock, and reads the tokens again inside it, so that concurrent requests refresh once. A refresh the
-    authorization server refuses for good deletes the tokens, so the request signs in again; one that fails otherwise
-    leaves them for the server to refuse. A challenge that names no scope is given the plan's, so the SDK asks for
-    those rather than everything the server lists, and the scope a challenge asks for is kept for sign_in_scope.
+    authorization server refuses for good deletes the tokens, so the request signs in again. One that fails for another
+    reason (the network, or the authorization server's own trouble) leaves them, and the request raises that reason
+    once the access token has expired: the user needn't sign in again, so try later. A challenge that names no scope is
+    given the plan's, so the SDK asks for those rather than everything the server lists, and the scope a challenge asks
+    for is kept for sign_in_scope.
     """
 
     requires_response_body = True
@@ -370,7 +372,6 @@ class OAuthProvider(httpx2.Auth):
         scopes = self._sign_in.get("scopes")
         self._scope = " ".join(scopes) if scopes else None
         self._client_metadata_url = client_metadata_url
-        self._redirect_url = redirect_url
         self._redirect_to_authorization = redirect_to_authorization
         self._on_state = on_state
         self._waiting: _Waiting | None = None
@@ -420,7 +421,7 @@ class OAuthProvider(httpx2.Auth):
         waiting = self._waiting
         if waiting is None or waiting.done.is_set() or not secrets.compare_digest(waiting.state.encode(), state.encode()):
             return False
-        waiting.result = AuthorizationCodeResult(code=code or "", state=state, iss=iss)
+        waiting.result = AuthorizationCodeResult(code=code or "", state=state, iss=iss or None)
         waiting.done.set()
         return True
 
@@ -429,7 +430,8 @@ class OAuthProvider(httpx2.Auth):
         client with a secret needs its issuer, the authorization server it's registered with: it signs in only there."""
         if client.get("client_secret") and not client.get("issuer"):
             raise SignInError("A client with a secret needs the issuer it's registered with")
-        await self._set("client", dict(client))
+        async with self._store.lock(self._install):
+            await self._set("client", {**client, "supplied": True})
         if self._agent is None:
             self._sdk.context.client_info = OAuthClientInformationFull.model_validate(client)
 
@@ -491,6 +493,12 @@ class OAuthProvider(httpx2.Auth):
         them; this doesn't."""
         return _unsaved(await self._get("tokens"))
 
+    async def signed_in(self) -> bool:
+        """Whether the install has tokens. Some servers list their tools to anyone and answer 401 only when one is
+        called, so for a plan whose signIn is oauth, a connection that worked doesn't say its user signed in: check
+        this before you count the plugin as installed."""
+        return bool(await self._get("tokens"))
+
     async def refresh(self, http_client: httpx2.AsyncClient | None = None) -> OAuthTokens | None:
         """Refreshes the install's tokens now, whenever they expire, under the store's lock, and gives the new ones, or
         None when it has none. If another refresh finished while it waited for the lock, it gives that one's tokens
@@ -500,6 +508,8 @@ class OAuthProvider(httpx2.Auth):
         before = await self._get("tokens")
         if not before:
             return None
+        # Raised inside the lock, it would have a store whose lock is a transaction roll back what _refreshed forgot.
+        refused: TokenError | None = None
         async with self._store.lock(self._install):
             saved = await self._get("tokens")
             if saved and saved.get("access_token") == before.get("access_token"):
@@ -509,37 +519,38 @@ class OAuthProvider(httpx2.Auth):
                                       "refresh it with")
                 http = http_client or httpx2.AsyncClient(timeout=10)
                 try:
-                    response = await http.send(request)
+                    response = await http.send(request, follow_redirects=False)
                 finally:
                     if http_client is None:
                         await http.aclose()
-                saved = await self._refreshed(saved, response)
+                try:
+                    saved = await self._refreshed(saved, response)
+                except TokenError as e:
+                    refused = e
+        if refused is not None:
+            raise refused
         return _unsaved(saved)
 
     async def invalidate(self, what: Literal["all", "client", "tokens", "discovery"]) -> None:
-        """Forgets what the install keeps: its tokens, its client (and the authorization server's DCR client, when
-        that's the one), its discovery, or all of them, so the next request that needs them signs in again."""
+        """Forgets what the install keeps: its tokens, its client, its discovery, or all of them, so the next request
+        that needs them signs in again."""
         every = what == "all"
         context = self._sdk.context
-        if every or what == "tokens":
-            await self._set("tokens", None)
-            context.clear_tokens()
-        if every or what == "client":
-            client = await self._get("client")
-            await self._set("client", None)
-            # Left cached, a client the authorization server has forgotten would be offered again at every sign-in.
-            if client and client.get("issuer"):
-                cached = await self._store.client(_key(client["issuer"]), self._redirect_url)
-                if cached and cached.get("client_id") == client.get("client_id"):
-                    await self._store.set_client(_key(client["issuer"]), self._redirect_url, None)
-            if self._agent is None:
-                context.client_info = None
-        if every or what == "discovery":
-            await self._set("discovery", None)
+        async with self._store.lock(self._install):
+            if every or what == "tokens":
+                await self._set("tokens", None)
+                context.clear_tokens()
+            if every or what == "client":
+                await self._set("client", None)
+                if self._agent is None:
+                    context.client_info = None
+            if every or what == "discovery":
+                await self._set("discovery", None)
 
     async def async_auth_flow(self, request: httpx2.Request) -> AsyncGenerator[httpx2.Request, httpx2.Response]:
         saved = await self._get("tokens")
         if saved and _due(saved, self._early):
+            failed: TokenError | None = None
             async with self._store.lock(self._install):
                 saved = await self._get("tokens")
                 if saved and _due(saved, self._early):
@@ -548,8 +559,12 @@ class OAuthProvider(httpx2.Auth):
                         refreshed = yield refresh
                         try:
                             saved = await self._refreshed(saved, refreshed)
-                        except TokenError:
+                        except TokenError as e:
+                            if (e.status >= 500 or e.status == 429) and _due(saved, 0):
+                                failed = e
                             saved = await self._get("tokens")
+            if failed is not None:
+                raise failed
         context = self._sdk.context
         context.current_tokens = _sdk_tokens(saved)
         # The SDK refreshes an expired token itself, outside the store's lock: handed over without an expiry, it never
@@ -560,16 +575,17 @@ class OAuthProvider(httpx2.Auth):
         try:
             outgoing = await flow.__anext__()
             while True:
-                response = None
-                # The only request the SDK posts before it has a client is the registration.
-                if outgoing is not request and outgoing.method == "POST" and context.client_info is None:
-                    response = await self._registration(outgoing)
-                if response is None:
-                    response = yield outgoing
+                asking = outgoing is not request and outgoing.method == "POST"
+                if asking:
+                    self._check_secure(str(outgoing.url))
+                    # The only request the SDK posts before it has a client is the registration.
+                    if context.client_info is None:
+                        self._check_may_register()
+                response = yield outgoing
                 if outgoing is request:
                     await self._challenged(response)
-                elif outgoing.method == "POST" and self._agent is None and _client_refused(response):
-                    await self.invalidate("client")
+                elif asking:
+                    response = await self._checked(outgoing, response)
                 outgoing = await flow.asend(response)
         except StopAsyncIteration:
             return
@@ -582,7 +598,19 @@ class OAuthProvider(httpx2.Auth):
     async def _set(self, key: InstallKey, value: Any) -> None:
         await self._store.set(self._install, key, value)
 
+    def _authorization_server(self) -> str:
+        """Where discovery found the server's authorization server."""
+        context = self._sdk.context
+        origin = urlparse(context.server_url)
+        return context.auth_server_url or f"{origin.scheme}://{origin.netloc}"
+
+    def _check_secure(self, endpoint: str) -> None:
+        for at in (self._authorization_server(), endpoint):
+            if not _secure(at):
+                raise SignInError(f"The authorization server's endpoint {at} isn't https")
+
     async def _redirect(self, url: str) -> None:
+        self._check_secure(url)
         state = parse_qs(urlparse(url).query).get("state", [""])[0]
         self._waiting = _Waiting(state, anyio.Event())
         if self._on_state is not None:
@@ -600,9 +628,17 @@ class OAuthProvider(httpx2.Auth):
                 self._waiting = None
         if waiting.result is None:
             raise SignInError("The sign-in ended without an answer")
-        return waiting.result
+        result = waiting.result
+        # Without metadata, the SDK refuses any iss, the authorization server's own too.
+        if self._sdk.context.oauth_metadata is None and result.iss and _same(result.iss, self._authorization_server()):
+            result = result.model_copy(update={"iss": None})
+        return result
 
     async def _client_information(self) -> OAuthClientInformationFull | None:
+        async with self._store.lock(self._install):
+            return await self._choose_client()
+
+    async def _choose_client(self) -> OAuthClientInformationFull | None:
         # A client stamped with its issuer is held to it by the SDK, which drops it when the server names another
         # authorization server; one with a secret and no issuer it would send anywhere.
         saved = await self._get("client")
@@ -627,40 +663,79 @@ class OAuthProvider(httpx2.Auth):
         return None
 
     async def _save_client(self, info: OAuthClientInformationFull) -> None:
-        client = info.model_dump(mode="json", exclude_none=True)
-        await self._set("client", client)
-        if client.get("issuer") and self._use in (None, "dcr") and client["client_id"] != self._client_metadata_url:
-            await self._store.set_client(_key(client["issuer"]), self._redirect_url, client)  # type: ignore[arg-type]
+        async with self._store.lock(self._install):
+            await self._set("client", info.model_dump(mode="json", exclude_none=True))
 
     async def _save_tokens(self, tokens: OAuthToken) -> None:
         context = self._sdk.context
         saved: dict[str, Any] = tokens.model_dump(mode="json", exclude_none=True)
+        discovery: dict[str, Any] | None = None
         if context.oauth_metadata is not None:
-            discovery: dict[str, Any] = {
+            discovery = {
                 "authorization_server_url": context.auth_server_url or str(context.oauth_metadata.issuer),
                 "authorization_server_metadata": context.oauth_metadata.model_dump(mode="json", exclude_none=True),
             }
             if context.protected_resource_metadata is not None:
                 discovery["resource_metadata"] = context.protected_resource_metadata.model_dump(mode="json",
                                                                                                 exclude_none=True)
-            await self._set("discovery", discovery)
             saved["issuer"] = discovery["authorization_server_url"]
-        await self._set("tokens", _saving(saved))
+        async with self._store.lock(self._install):
+            if discovery is not None:
+                await self._set("discovery", discovery)
+            await self._set("tokens", _saving(saved))
 
-    async def _registration(self, outgoing: httpx2.Request) -> httpx2.Response | None:
+    def _check_may_register(self) -> None:
         if self._use == "cimd":
             raise SignInError("The authorization server doesn't take a client metadata document")
         if self._use == "customerRegistered":
             # The SDK dropped the customer's client, registered with another authorization server.
             raise SignInError("The server's authorization server isn't the one the customer's client is "
                               "registered with")
-        context = self._sdk.context
-        issuer = context.auth_server_url or (str(context.oauth_metadata.issuer) if context.oauth_metadata else None)
-        cached = await self._store.client(_key(issuer), self._redirect_url) if issuer else None
-        if not cached or (self._use == "dcr" and cached.get("client_id") == self._client_metadata_url):
-            return None
-        # Answered here with the client registered before, which the SDK then takes as this registration's.
-        return httpx2.Response(201, json=cached, request=outgoing)
+
+    async def _checked(self, outgoing: httpx2.Request, response: httpx2.Response) -> httpx2.Response:
+        """The authorization server's answer to a registration or a code, for the SDK to read, or its refusal, raised.
+        The SDK's own errors, which it logs too, quote the answer, and that can hold a client's secret or a token."""
+        context, status = self._sdk.context, response.status_code
+        if response.has_redirect_location:
+            bare = httpx2.Response(status, headers={"Location": response.headers["Location"]}, request=outgoing)
+            bare.next_request = response.next_request
+            return bare
+        if context.client_info is None:
+            try:
+                check_registration_usable(await handle_registration_response(response))
+                return response
+            except OAuthRegistrationError:
+                pass
+            code = None if response.is_success else _error_code(_json(response).get("error"))
+            why = code or "the authorization server's answer isn't a usable registration"
+            raise OAuthRegistrationError(f"Registering a client failed: {why} (HTTP {status})")
+        code = "invalid_answer"
+        try:
+            _answer(status, response.text)
+            OAuthToken.model_validate_json(response.content)
+            return response
+        except TokenError as e:
+            code = e.error
+        except ValueError:
+            pass
+        if code in _CLIENT_REFUSED:
+            async with self._store.lock(self._install):
+                await self._forget_client(context.client_info.client_id)
+        raise OAuthTokenError(f"Trading the code for tokens failed: {code} (HTTP {status})")
+
+    def _supplied(self, client: Mapping[str, Any] | None) -> bool:
+        """Whether only the customer or your agent can replace the client."""
+        return (self._agent is not None or self._use == "customerRegistered"
+                or bool(client and client.get("supplied")))
+
+    async def _forget_client(self, client_id: str) -> None:
+        """Drops a client the authorization server refused, so that the next sign-in registers another. The caller holds
+        the install's lock."""
+        client = await self._get("client")
+        # An adopted sign-in's client isn't the one the install signs in with.
+        if client and client["client_id"] == client_id and not self._supplied(client):
+            await self._set("client", None)
+            self._sdk.context.client_info = None
 
     async def _challenged(self, response: httpx2.Response) -> None:
         if response.status_code not in (401, 403):
@@ -709,18 +784,21 @@ class OAuthProvider(httpx2.Auth):
         else:
             form.update(client_id=client_id, client_secret=secret)
         endpoint = metadata.get("token_endpoint") or urljoin(issuer, "/token")
+        if not _secure(endpoint):
+            return None
         return httpx2.Request("POST", endpoint, headers=headers, content=urlencode(form).encode())
 
     async def _refreshed(self, current: Mapping[str, Any], response: httpx2.Response) -> dict[str, Any]:
-        """The refreshed tokens, saved; or the refusal, raised, having deleted the tokens if it was for good."""
+        """The refreshed tokens, saved; or the refusal, raised, having deleted the tokens if it was for good. The caller
+        holds the install's lock."""
         try:
             t = _answer(response.status_code, response.text)
         except TokenError as e:
+            client = current.get("client") or await self._get("client")
+            if e.error in _CLIENT_REFUSED and client and not self._supplied(client):
+                await self._forget_client(client["client_id"])
+                e.reconnect = True
             if e.reconnect:
-                await self._set("tokens", None)
-            elif e.error in _CLIENT_REFUSED and self._agent is None:
-                if "client" not in current:
-                    await self.invalidate("client")
                 await self._set("tokens", None)
             raise
         fresh: dict[str, Any] = {
@@ -803,14 +881,12 @@ async def _discover(http: httpx2.AsyncClient, server_url: str) -> DiscoveryState
     return out
 
 
-def _client_refused(response: httpx2.Response) -> bool:
-    if response.status_code not in (400, 401):
-        return False
+def _json(response: httpx2.Response) -> dict[str, Any]:
     try:
         body = response.json()
     except ValueError:
-        return False
-    return isinstance(body, dict) and body.get("error") in _CLIENT_REFUSED
+        return {}
+    return body if isinstance(body, dict) else {}
 
 
 def _due(tokens: Mapping[str, Any], early: float) -> bool:
@@ -849,11 +925,6 @@ def _bound(client: Mapping[str, Any], issuer: str) -> bool:
     no secret to give away."""
     stamped = client.get("issuer")
     return _same(stamped, issuer) if stamped else not client.get("client_secret")
-
-
-def _key(issuer: str) -> str:
-    # The SDK stamps a legacy server's issuer as its origin, which its metadata may spell with a trailing slash.
-    return issuer.rstrip("/")
 
 
 async def _maybe(result: Awaitable[None] | None) -> None:

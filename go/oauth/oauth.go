@@ -1,5 +1,5 @@
 // Package oauth signs your users in to the servers a Prong plan names, as the MCP Go SDK's auth.OAuthHandler: by your
-// client metadata document (CIMD), a client registered once per authorization server (DCR), a pre-registered client,
+// client metadata document (CIMD), a client each install registers for itself (DCR), a pre-registered client,
 // a customer's client, or a client your agent registered itself, with PKCE, the plan's scopes, and access tokens
 // refreshed one at a time per install before they expire. What it keeps goes in your Store.
 //
@@ -67,6 +67,9 @@ type Client struct {
 	// TokenAuth is how the client was registered to send its secret: client_secret_basic or client_secret_post.
 	TokenAuth string `json:"token_endpoint_auth_method,omitempty"`
 	Issuer    string `json:"issuer,omitempty"`
+	// Supplied is set by SetClient: a client the authorization server refuses is forgotten, and another registered,
+	// unless it was supplied.
+	Supplied bool `json:"supplied,omitempty"`
 }
 
 // AgentClient is a client your agent registered with a provider, as your own config holds it.
@@ -145,7 +148,10 @@ type Options struct {
 	// and registers by DCR where it doesn't. For customerRegistered, give the install the customer's client with
 	// Handler.SetClient before it signs in.
 	SignIn *plan.SignIn
-	// RedirectURL is where the authorization server sends the user back to, with the code and state.
+	// RedirectURL is where the authorization server sends the user back to, with the code and state. Give each plugin
+	// its own, its path ending in the plugin's name, and refuse there a state that's another plugin's: an authorization
+	// server sends a code only to a redirect URL the client registered, so one plugin's sign-in can't then be finished
+	// through another's.
 	RedirectURL string
 	// ClientMetadataURL is your client metadata document's https URL, your client ID wherever you sign in by CIMD.
 	ClientMetadataURL string
@@ -249,7 +255,16 @@ func (h *Handler) SetClient(ctx context.Context, c Client) error {
 	if c.Secret != "" && c.Issuer == "" {
 		return errors.New("oauth: a client with a secret needs the issuer it's registered with")
 	}
-	return h.set(ctx, keyClient, &c)
+	c.Supplied = true
+	return h.store.Lock(ctx, h.o.Install, func(ctx context.Context) error { return h.set(ctx, keyClient, &c) })
+}
+
+// SignedIn says whether the install has tokens. Some servers list their tools to anyone and answer 401 only when one
+// is called, so for a plan whose signIn is oauth, a connection that worked doesn't say its user signed in: check this
+// before you count the plugin as installed.
+func (h *Handler) SignedIn(ctx context.Context) (bool, error) {
+	var t Tokens
+	return h.get(ctx, keyTokens, &t)
 }
 
 // Adoption is a sign-in made before the install came to Prong, as your own code kept it.
@@ -334,7 +349,8 @@ func (h *Handler) TokenSource(ctx context.Context) (oauth2.TokenSource, error) {
 
 // Tokens is the install's tokens, or nil, refreshing them first, under the store's lock, when the access token expires
 // within RefreshBefore. A refresh the authorization server refuses for good deletes them, so the next request signs in
-// again; one that fails otherwise leaves them for the server to refuse.
+// again. One that fails for another reason (the network, or the authorization server's own trouble) leaves them, and
+// Tokens fails with that reason once the access token has expired: the user needn't sign in again, so try later.
 func (h *Handler) Tokens(ctx context.Context) (*Tokens, error) {
 	var t Tokens
 	ok, err := h.get(ctx, keyTokens, &t)
@@ -345,6 +361,7 @@ func (h *Handler) Tokens(ctx context.Context) (*Tokens, error) {
 		return &t, nil
 	}
 	var out *Tokens
+	var failed error
 	err = h.store.Lock(ctx, h.o.Install, func(ctx context.Context) error {
 		var current Tokens
 		ok, err := h.get(ctx, keyTokens, &current)
@@ -357,19 +374,34 @@ func (h *Handler) Tokens(ctx context.Context) (*Tokens, error) {
 			out = &current
 			return nil
 		}
-		fresh, failed, err := h.refresh(ctx, &current)
+		fresh, refused, err := h.refresh(ctx, &current)
 		var te *TokenError
 		switch {
 		case err != nil:
 			return err
-		case failed == nil:
+		case refused == nil:
 			out = fresh
-		case !errors.As(failed, &te) || !te.Reconnect:
+		case errors.As(refused, &te) && te.Reconnect:
+		case passing(refused) && !time.Now().Before(current.ExpiresAt):
+			failed = refused
+		default:
 			out = &current
 		}
 		return nil
 	})
+	if err == nil {
+		err = failed
+	}
 	return out, err
+}
+
+// passing says a refresh failed for a reason that isn't the sign-in's, so it may work later.
+func passing(err error) bool {
+	if te := (*TokenError)(nil); errors.As(err, &te) {
+		return te.Status >= 500 || te.Status == http.StatusTooManyRequests
+	}
+	var refused *SignInError
+	return !errors.As(err, &refused)
 }
 
 // Refresh refreshes the install's tokens now, whenever they expire, under the store's lock, and gives the new ones, or
@@ -383,6 +415,8 @@ func (h *Handler) Refresh(ctx context.Context) (*Tokens, error) {
 		return nil, err
 	}
 	var out *Tokens
+	// Kept out of what Lock's fn returns: a store whose lock is a transaction would roll back what refresh forgot.
+	var failed error
 	err = h.store.Lock(ctx, h.o.Install, func(ctx context.Context) error {
 		var current Tokens
 		ok, err := h.get(ctx, keyTokens, &current)
@@ -393,13 +427,12 @@ func (h *Handler) Refresh(ctx context.Context) (*Tokens, error) {
 			out = &current
 			return nil
 		}
-		fresh, failed, err := h.refresh(ctx, &current)
-		if err != nil {
-			return err
-		}
-		out = fresh
-		return failed
+		out, failed, err = h.refresh(ctx, &current)
+		return err
 	})
+	if err == nil {
+		err = failed
+	}
 	return out, err
 }
 
@@ -407,7 +440,8 @@ func (h *Handler) due(t *Tokens) bool {
 	return t.RefreshToken != "" && !t.ExpiresAt.IsZero() && !time.Now().Add(h.early).Before(t.ExpiresAt)
 }
 
-// refresh gives the install's refreshed tokens, or why it couldn't refresh them (failed), or the store's error.
+// refresh gives the install's refreshed tokens, or why it couldn't refresh them (failed), or the store's error. The
+// caller holds the install's lock.
 func (h *Handler) refresh(ctx context.Context, current *Tokens) (fresh *Tokens, failed, err error) {
 	if current.RefreshToken == "" {
 		return nil, refuse("the install's tokens have no refresh token"), nil
@@ -440,8 +474,13 @@ func (h *Handler) refresh(ctx context.Context, current *Tokens) (fresh *Tokens, 
 	h.authenticate(c, &d, header, form)
 	a, err := tokenRequest(ctx, h.http, d.endpoint("token"), header, form)
 	if err != nil {
-		if te := (*TokenError)(nil); errors.As(err, &te) && te.Reconnect {
-			return nil, err, h.set(ctx, keyTokens, nil)
+		if te := (*TokenError)(nil); errors.As(err, &te) {
+			if err := h.forgetRefused(ctx, c, te); err != nil {
+				return nil, nil, err
+			}
+			if te.Reconnect {
+				return nil, te, h.set(ctx, keyTokens, nil)
+			}
 		}
 		return nil, err, nil
 	}
@@ -495,13 +534,6 @@ func (h *Handler) Authorize(ctx context.Context, req *http.Request, res *http.Re
 	if err != nil {
 		return err
 	}
-	if err := h.set(ctx, keyDiscovery, d); err != nil {
-		return err
-	}
-	c, err := h.client(ctx, d, true)
-	if err != nil {
-		return err
-	}
 	// The scope the challenge asks for; else the plan's rather than everything the server lists.
 	scope := param(challenges, "scope")
 	if scope == "" {
@@ -510,17 +542,46 @@ func (h *Handler) Authorize(ctx context.Context, req *http.Request, res *http.Re
 	if scope == "" {
 		scope = strings.Join(d.Scopes, " ")
 	}
+	var a Authorization
+	err = h.store.Lock(ctx, h.o.Install, func(ctx context.Context) error {
+		var err error
+		a, err = h.start(ctx, d, scope)
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	// Without the lock, which the user would otherwise hold for as long as they take to sign in.
+	cb, err := h.o.Redirect(ctx, a)
+	if err != nil {
+		return err
+	}
+	if cb == nil {
+		return ErrSignInStarted
+	}
+	return h.Finish(ctx, *cb)
+}
+
+// start keeps a new sign-in's state and gives where to send the user for it. The caller holds the install's lock.
+func (h *Handler) start(ctx context.Context, d *discovery, scope string) (Authorization, error) {
+	if err := h.set(ctx, keyDiscovery, d); err != nil {
+		return Authorization{}, err
+	}
+	c, err := h.client(ctx, d, true)
+	if err != nil {
+		return Authorization{}, err
+	}
 	verifier := oauth2.GenerateVerifier()
 	state := rand.Text()
 	if err := h.set(ctx, keyVerifier, verifier); err != nil {
-		return err
+		return Authorization{}, err
 	}
 	if err := h.set(ctx, keyState, state); err != nil {
-		return err
+		return Authorization{}, err
 	}
 	u, err := url.Parse(d.endpoint("authorize"))
 	if err != nil || u.Scheme == "" {
-		return fmt.Errorf("oauth: the authorization endpoint %q isn't a URL", d.endpoint("authorize"))
+		return Authorization{}, fmt.Errorf("oauth: the authorization endpoint %q isn't a URL", d.endpoint("authorize"))
 	}
 	q := u.Query()
 	q.Set("response_type", "code")
@@ -534,50 +595,58 @@ func (h *Handler) Authorize(ctx context.Context, req *http.Request, res *http.Re
 	}
 	q.Set("resource", d.Resource)
 	u.RawQuery = q.Encode()
-	cb, err := h.o.Redirect(ctx, Authorization{URL: u.String(), State: state})
-	if err != nil {
-		return err
-	}
-	if cb == nil {
-		return ErrSignInStarted
-	}
-	return h.Finish(ctx, *cb)
+	return Authorization{URL: u.String(), State: state}, nil
 }
 
 // Finish finishes a sign-in with what the redirect URL received: it checks the state is the one this install's
 // sign-in was sent with, forgets it, and trades the code for tokens. Check which install a callback is for by its
-// state before calling it.
+// state before calling it. It takes the store's lock for the install, so don't call it holding that.
 func (h *Handler) Finish(ctx context.Context, cb Callback) error {
+	// Kept out of what Lock's fn returns: a store whose lock is a transaction would roll back forgetting the state.
+	var failed error
+	err := h.store.Lock(ctx, h.o.Install, func(ctx context.Context) (err error) {
+		failed, err = h.finish(ctx, cb)
+		return err
+	})
+	if err == nil {
+		err = failed
+	}
+	return err
+}
+
+// finish gives why the sign-in couldn't be finished (failed), or the store's error. The caller holds the install's
+// lock.
+func (h *Handler) finish(ctx context.Context, cb Callback) (failed, err error) {
 	var want string
 	if ok, err := h.get(ctx, keyState, &want); err != nil {
-		return err
+		return nil, err
 	} else if !ok || subtle.ConstantTimeCompare([]byte(want), []byte(cb.State)) != 1 {
-		return errors.New("oauth: the state isn't this install's sign-in's")
+		return errors.New("oauth: the state isn't this install's sign-in's"), nil
 	}
 	if err := h.set(ctx, keyState, nil); err != nil {
-		return err
+		return nil, err
 	}
 	var verifier string
 	if ok, err := h.get(ctx, keyVerifier, &verifier); err != nil {
-		return err
+		return nil, err
 	} else if !ok {
-		return refuse("no sign-in is under way for this install")
+		return refuse("no sign-in is under way for this install"), nil
 	}
 	var d discovery
 	if ok, err := h.get(ctx, keyDiscovery, &d); err != nil {
-		return err
+		return nil, err
 	} else if !ok {
-		return refuse("no sign-in is under way for this install")
+		return refuse("no sign-in is under way for this install"), nil
 	}
 	if err := checkIss(&d, cb.Iss); err != nil {
-		return err
+		return err, nil
 	}
 	c, err := h.client(ctx, &d, false)
 	if err != nil {
-		return err
+		return err, nil
 	}
 	if c == nil {
-		return refuse("this install has no client to sign in with")
+		return refuse("this install has no client to sign in with"), nil
 	}
 	form := url.Values{"grant_type": {"authorization_code"}, "code": {cb.Code}, "redirect_uri": {h.o.RedirectURL},
 		"code_verifier": {verifier}, "resource": {d.Resource}}
@@ -585,47 +654,54 @@ func (h *Handler) Finish(ctx context.Context, cb Callback) error {
 	h.authenticate(c, &d, header, form)
 	a, err := tokenRequest(ctx, h.http, d.endpoint("token"), header, form)
 	if err != nil {
-		if te := (*TokenError)(nil); errors.As(err, &te) && (te.Code == "invalid_client" || te.Code == "unauthorized_client") {
-			h.forgetClient(ctx, c)
+		if te := (*TokenError)(nil); errors.As(err, &te) {
+			if err := h.forgetRefused(ctx, c, te); err != nil {
+				return nil, err
+			}
 		}
-		return err
+		return err, nil
 	}
 	t := tokens(a)
 	t.Issuer = d.AuthorizationServer
 	if err := h.set(ctx, keyTokens, t); err != nil {
-		return err
+		return nil, err
 	}
-	return h.set(ctx, keyVerifier, nil)
+	return nil, h.set(ctx, keyVerifier, nil)
 }
 
 // checkIss checks the authorization response's iss (RFC 9207): it must be there where the server says it sends it,
-// and be the server's where it's there.
+// and be the server's where it's there. Without metadata, the server's is the URL discovery found it at.
 func checkIss(d *discovery, iss string) error {
-	if d.Metadata == nil {
-		return nil
+	want := d.AuthorizationServer
+	if d.Metadata != nil {
+		if iss == "" && d.Metadata.AuthorizationResponseIssParameterSupported {
+			return errors.New("oauth: the authorization response has no iss, which its server says it sends")
+		}
+		want = d.Metadata.Issuer
 	}
-	if iss == "" && d.Metadata.AuthorizationResponseIssParameterSupported {
-		return errors.New("oauth: the authorization response has no iss, which its server says it sends")
-	}
-	if iss != "" && !sameIssuer(iss, d.Metadata.Issuer) {
-		return fmt.Errorf("oauth: the authorization response is from %q, not %q", iss, d.Metadata.Issuer)
+	if iss != "" && !sameIssuer(iss, want) {
+		return fmt.Errorf("oauth: the authorization response is from %q, not %q", iss, want)
 	}
 	return nil
 }
 
-// forgetClient drops a client the authorization server refused: left cached, it would be offered again at every
-// sign-in.
-func (h *Handler) forgetClient(ctx context.Context, c *Client) {
-	_ = h.set(ctx, keyClient, nil)
-	if c.Issuer == "" {
-		return
+// forgetRefused drops the client c when that's what the authorization server refused, so the next sign-in registers
+// another. A client your agent or its customer supplied stays: only they can replace it.
+func (h *Handler) forgetRefused(ctx context.Context, c *Client, te *TokenError) error {
+	if te.Code != "invalid_client" && te.Code != "unauthorized_client" || c.Supplied {
+		return nil
 	}
-	if b, err := h.store.Client(ctx, c.Issuer, h.o.RedirectURL); err == nil && b != nil {
-		var cached Client
-		if json.Unmarshal(b, &cached) == nil && cached.ID == c.ID {
-			_ = h.store.SetClient(ctx, c.Issuer, h.o.RedirectURL, nil)
-		}
+	switch h.use {
+	case plugin.RegistrationAgentRegistered, plugin.RegistrationHostClient, plugin.RegistrationCustomerRegistered:
+		return nil
 	}
+	te.Reconnect = true
+	var saved Client
+	// An adopted sign-in's client isn't the one the install signs in with.
+	if ok, err := h.get(ctx, keyClient, &saved); err != nil || !ok || saved.ID != c.ID || saved.Supplied {
+		return err
+	}
+	return h.set(ctx, keyClient, nil)
 }
 
 func (h *Handler) authenticate(c *Client, d *discovery, header http.Header, form url.Values) {
@@ -637,7 +713,7 @@ func (h *Handler) authenticate(c *Client, d *discovery, header http.Header, form
 }
 
 // client is the client the install signs in with, as the plan says, registering one by DCR if register is set and
-// the plan allows it. It's nil when there's none and register isn't set.
+// the plan allows it. It's nil when there's none and register isn't set. The caller holds the install's lock.
 func (h *Handler) client(ctx context.Context, d *discovery, register bool) (*Client, error) {
 	if h.use == plugin.RegistrationAgentRegistered || h.use == plugin.RegistrationHostClient {
 		return h.agentClient(d)
@@ -684,19 +760,8 @@ func (h *Handler) client(ctx context.Context, d *discovery, register bool) (*Cli
 			return pin(Client{ID: h.document, Issuer: issuer})
 		}
 	}
-	b, err := h.store.Client(ctx, issuer, h.o.RedirectURL)
-	if err != nil {
-		return nil, err
-	}
-	if b != nil {
-		var cached Client
-		if err := json.Unmarshal(b, &cached); err != nil {
-			return nil, fmt.Errorf("oauth: the store's client for %s: %w", issuer, err)
-		}
-		if h.use != plugin.RegistrationDCR || cached.ID != h.o.ClientMetadataURL {
-			return pin(cached)
-		}
-	}
+	// Never one another install registered. The server picks its authorization server, so it can name one that isn't
+	// its own, where the user has approved that client already and would be given a token for this server unasked.
 	if !register {
 		return nil, nil
 	}
@@ -725,19 +790,44 @@ func (h *Handler) client(ctx context.Context, d *discovery, register bool) (*Cli
 	if h.scope != "" {
 		m.Scope = h.scope
 	}
-	r, err := oauthex.RegisterClient(ctx, endpoint, &m, h.http)
+	r, err := registerClient(ctx, h.http, endpoint, &m)
 	if err != nil {
+		return nil, err
+	}
+	return pin(Client{ID: r.ClientID, Secret: r.ClientSecret, TokenAuth: r.TokenEndpointAuthMethod, Issuer: issuer})
+}
+
+type roundTripper func(*http.Request) (*http.Response, error)
+
+func (f roundTripper) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// registerClient is oauthex.RegisterClient, but for its errors: those quote the response, which can hold the client's
+// secret.
+func registerClient(ctx context.Context, hc *http.Client, endpoint string, m *oauthex.ClientRegistrationMetadata) (*oauthex.ClientRegistrationResponse, error) {
+	next := hc.Transport
+	if next == nil {
+		next = http.DefaultTransport
+	}
+	status := 0
+	watched := *hc
+	watched.Transport = roundTripper(func(r *http.Request) (*http.Response, error) {
+		res, err := next.RoundTrip(r)
+		if err == nil {
+			status = res.StatusCode
+		}
+		return res, err
+	})
+	r, err := oauthex.RegisterClient(ctx, endpoint, m, &watched)
+	var refused *oauthex.ClientRegistrationError
+	switch {
+	case err == nil:
+		return r, nil
+	case status == 0:
 		return nil, fmt.Errorf("oauth: registering a client: %w", err)
+	case errors.As(err, &refused) && wellFormed(refused.ErrorCode):
+		return nil, fmt.Errorf("oauth: registering a client: %s (HTTP %d)", refused.ErrorCode, status)
 	}
-	c := Client{ID: r.ClientID, Secret: r.ClientSecret, TokenAuth: r.TokenEndpointAuthMethod, Issuer: issuer}
-	b, err = json.Marshal(&c) //nolint:gosec // G117: kept in the Store, whose doc says to seal it
-	if err != nil {
-		return nil, err
-	}
-	if err := h.store.SetClient(ctx, issuer, h.o.RedirectURL, b); err != nil {
-		return nil, err
-	}
-	return pin(c)
+	return nil, fmt.Errorf("oauth: registering a client: the authorization server's answer isn't a registration (HTTP %d)", status)
 }
 
 // agentClient is the client your agent holds, sent only where both the URL discovery found the authorization server

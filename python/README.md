@@ -36,7 +36,7 @@ url = server["remote"]["url"]
 
 provider = oauth_provider(
     url, memory_store(), f"{user_id}:{key}", sign_in=server["signIn"],  # keep sign-ins in your database, sealed
-    redirect_url="https://agent.example/oauth/callback",
+    redirect_url=f"https://agent.example/oauth/callback/{plan['plugin']}",
     client_metadata_url="https://agent.example/oauth/client.json",
     client_metadata={"client_name": "My agent"},
     redirect_to_authorization=send_user_to,  # your redirect URL calls: await provider.finish(state, code, iss)
@@ -50,12 +50,18 @@ await telemetry.close()
 ```
 
 The API's methods are plain calls (`prong.plugins.search`), and `Telemetry` and `prong.oauth` are async. A sign-in
-waits in the process that started it, for your redirect URL to call `provider.finish` there.
+waits in the process that started it, for your redirect URL to call `provider.finish` there. Give each plugin a redirect
+URL of its own, as here, and finish there only sign-ins to that plugin ([why](https://prong.com/docs/oauth#redirect)).
+
+Some servers list their tools without a sign-in: where the plan's `signIn` is `oauth`, check
+`await provider.signed_in()` before you report the plugin installed.
 
 The provider refreshes an access token that expires within a minute; `refresh_before` (seconds) widens that. A host
 that hands the tokens to something else to call the server with, and refreshes them on a schedule, sets it to at least
 its interval, or calls `await provider.refresh()` to refresh now. Both run under the store's lock, and `refresh` raises
-a `TokenError` whose `reconnect` is set when the refresh token is no good any more.
+a `TokenError` whose `reconnect` is set when the refresh token is no good any more. When a refresh fails for another
+reason, such as the network or a 5xx, the tokens stay, and once the access token has expired a request fails with that
+reason: try later rather than ask the user to sign in.
 
 To count people across reinstalls and devices rather than installs, give `Telemetry` a `user_salt` and give each
 `ServerUse` (or `PluginUse`) and `report_install` your own stable id for the user, as `user=`. Reports carry only

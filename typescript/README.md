@@ -45,7 +45,7 @@ const provider = oauthProvider({
   store: memoryStore(), // keep sign-ins in your own database, sealed, in production
   install: `${userId}:${key}`,
   signIn: server.signIn,
-  redirectUrl: "https://agent.example/oauth/callback",
+  redirectUrl: `https://agent.example/oauth/callback/${plan.plugin}`,
   clientMetadataUrl: "https://agent.example/oauth/client.json",
   clientMetadata: { client_name: "My agent" },
   redirectToAuthorization: (url) => sendUserTo(url),
@@ -71,12 +71,20 @@ await telemetry.close();
 ```
 
 When the server wants a sign-in, `connect` throws the SDK's `UnauthorizedError` once the user has been sent to sign in.
-At your redirect URL, check the state and finish: `if (await provider.verifyState(state)) await transport.finishAuth(code)`.
+At your redirect URL, check the state and finish:
+`if (await provider.verifyState(state, iss)) await transport.finishAuth(code)`, with the `iss` parameter where there is
+one. Give each plugin a redirect URL of its own, as here, and finish there only sign-ins to that plugin
+([why](https://prong.com/docs/oauth#redirect)).
+
+Some servers list their tools without a sign-in: where the plan's `signIn` is `oauth`, check `await provider.signedIn()`
+before you report the plugin installed.
 
 The provider refreshes an access token that expires within a minute; `refreshBeforeMs` widens that. A host that hands
 the tokens to something else to call the server with, and refreshes them on a schedule, sets it to at least its
 interval, or calls `provider.refresh()` to refresh now. Both run under the store's lock, and `refresh` throws a
-`TokenError` whose `reconnect` is set when the refresh token is no good any more.
+`TokenError` whose `reconnect` is set when the refresh token is no good any more. When a refresh fails for another
+reason, such as the network or a 5xx, the tokens stay, and once the access token has expired a request fails with that
+reason: try later rather than ask the user to sign in.
 
 ## What's in it
 

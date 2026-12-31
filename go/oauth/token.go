@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"slices"
 	"strings"
 )
@@ -15,7 +16,9 @@ import (
 // TokenError is a token endpoint's refusal. Reconnect says the code or refresh token is no good any more, so the
 // user signs in again (report the install as reconnect); otherwise it may be worth trying again later.
 type TokenError struct {
-	Code        string
+	// Code is the OAuth error the endpoint gave, or http_ and its status where it gave none that's well formed.
+	Code string
+	// Description is this package's own, never the endpoint's, whose answer can hold a credential.
 	Description string
 	Status      int
 	Reconnect   bool
@@ -31,6 +34,11 @@ func (e *TokenError) Error() string {
 // The errors that mean the grant is gone: RFC 6749's, and what GitHub and Slack say instead.
 var goneGrants = []string{"invalid_grant", "bad_verification_code", "bad_refresh_token", "invalid_code",
 	"invalid_refresh_token", "token_revoked", "token_expired"}
+
+// wellFormed says code is an OAuth error code, not some other part of an answer.
+func wellFormed(code string) bool { return errorCode.MatchString(code) }
+
+var errorCode = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,64}$`)
 
 // tokenAnswer is a token endpoint's answer, as the provider put it.
 type tokenAnswer struct {
@@ -77,15 +85,16 @@ func tokenRequest(ctx context.Context, hc *http.Client, endpoint string, header 
 	}
 	// GitHub sends its errors with 200, and Slack says {"ok": false, "error": ...}.
 	code, _ := body["error"].(string)
-	if code == "" && body["ok"] == false {
-		code = "unknown_error"
-	}
-	if code != "" || res.StatusCode < 200 || res.StatusCode > 299 {
-		if code == "" {
+	failed := res.StatusCode < 200 || res.StatusCode > 299
+	if failed || code != "" || body["ok"] == false {
+		switch {
+		case wellFormed(code):
+		case failed:
 			code = fmt.Sprintf("http_%d", res.StatusCode)
+		default:
+			code = "unknown_error"
 		}
-		description, _ := body["error_description"].(string)
-		return nil, &TokenError{Code: code, Description: description, Status: res.StatusCode, Reconnect: slices.Contains(goneGrants, code)}
+		return nil, &TokenError{Code: code, Status: res.StatusCode, Reconnect: slices.Contains(goneGrants, code)}
 	}
 	// Slack's oauth.v2.access puts the bot's token at the top and the user's under authed_user; its oauth.v2.user.access
 	// puts the user's at the top. The user's is the one an install signs in with.

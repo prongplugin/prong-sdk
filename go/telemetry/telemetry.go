@@ -136,7 +136,11 @@ type Telemetry struct {
 	stopped  sync.Once
 	done     chan struct{}
 
-	mu       sync.Mutex
+	mu sync.Mutex
+	// queueing is how many Ticks and Session.Ends are under way, whose reports are in no list Close would find, and
+	// queued says it changed.
+	queueing int
+	queued   *sync.Cond
 	sessions map[string]*state
 	// schemas are the input schemas of each server's tools, by installId and server, then tool.
 	schemas map[[2]string]map[string]any
@@ -156,6 +160,7 @@ func New(opts Options) *Telemetry {
 	t := &Telemetry{outbox: outbox.New(opts.Client, opts.Outbox), idle: opts.Idle, observe: opts.Observe,
 		review: opts.Review, check: opts.Check, friction: opts.Friction, userSalt: opts.UserSalt, sessions: map[string]*state{},
 		schemas: map[[2]string]map[string]any{}, stop: make(chan struct{}), done: make(chan struct{})}
+	t.queued = sync.NewCond(&t.mu)
 	if t.idle <= 0 {
 		t.idle = SessionIdle
 	}
@@ -406,6 +411,8 @@ func (t *Telemetry) addInstall(ctx context.Context, r *reports.InstallRequest, u
 func (t *Telemetry) Tick(ctx context.Context) error {
 	now := time.Now()
 	t.mu.Lock()
+	t.queueing++
+	defer t.doneQueueing()
 	ended := t.ended
 	t.ended = nil
 	for _, s := range t.sessions {
@@ -417,11 +424,28 @@ func (t *Telemetry) Tick(ctx context.Context) error {
 	return t.send(ctx, ended)
 }
 
-// Close ends every session, stops the timer and sends what's queued once. What Prong doesn't take stays queued.
+func (t *Telemetry) doneQueueing() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.queueing--
+	t.queued.Broadcast()
+}
+
+// Close ends every session, stops the timer, waits, as long as ctx lasts, for a Tick or Session.End that's running and
+// sends what's queued once. What Prong doesn't take stays queued.
 func (t *Telemetry) Close(ctx context.Context) error {
 	t.stopped.Do(func() { close(t.stop) })
 	<-t.done
+	stop := context.AfterFunc(ctx, func() {
+		t.mu.Lock()
+		defer t.mu.Unlock()
+		t.queued.Broadcast()
+	})
+	defer stop()
 	t.mu.Lock()
+	for t.queueing > 0 && ctx.Err() == nil {
+		t.queued.Wait()
+	}
 	ended := t.ended
 	t.ended = nil
 	for _, s := range t.sessions {
@@ -571,6 +595,8 @@ func (s *Session) Call(server ServerUse, tool string, r CallResult) {
 // running when it ends isn't counted.
 func (s *Session) End(ctx context.Context) {
 	s.t.mu.Lock()
+	s.t.queueing++
+	defer s.t.doneQueueing()
 	ended := s.t.endLocked(s.state)
 	s.t.mu.Unlock()
 	if ended {

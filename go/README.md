@@ -33,7 +33,7 @@ server := p.Servers["notes"]
 h, err := oauth.NewHandler(oauth.Options{
 	Store: &oauth.MemoryStore{}, // keep sign-ins in your own database, sealed, in production
 	Install: userID + ":notes", SignIn: &server.SignIn,
-	RedirectURL: "http://127.0.0.1:8976/callback", Redirect: openBrowserAndWait,
+	RedirectURL: "http://127.0.0.1:8976/callback/" + p.Plugin, Redirect: openBrowserAndWait,
 })
 session, err := mcp.NewClient(&mcp.Implementation{Name: "my-agent", Version: "1.0.0"}, nil).
 	Connect(ctx, &mcp.StreamableClientTransport{Endpoint: server.Remote.URL, OAuthHandler: h}, nil)
@@ -54,6 +54,10 @@ A call fails with a `*prong.Error`; act on its `Reason`. `plugins.Get`'s plan an
 updates' and content's entries, are checked against Prong's signatures before they're returned; an answer that doesn't
 check out fails with a `*prong.SignatureError`.
 
+Give each plugin a redirect URL of its own, as here, and finish there only sign-ins to that plugin
+([why](https://prong.com/docs/oauth#redirect)). Some servers list their tools without a sign-in: where the plan's
+`signIn` is `oauth`, check `Handler.SignedIn` before you report the plugin installed.
+
 A backend that can't wait for the sign-in returns `nil` from `Redirect` after handing the URL to its UI; the connection
 then fails with `oauth.ErrSignInStarted`, and its redirect URL calls `Handler.Finish`.
 
@@ -63,7 +67,9 @@ and says which outcome to report for it; drop the sign-in from your store after 
 The handler refreshes an access token that expires within a minute; `Options.RefreshBefore` widens that. A host that
 hands the tokens to something else to call the server with, and refreshes them on a schedule, sets it to at least its
 interval, or calls `Handler.Refresh` to refresh now. Both run under the store's lock, and `Refresh` fails with a
-`*oauth.TokenError` whose `Reconnect` is set when the refresh token is no good any more.
+`*oauth.TokenError` whose `Reconnect` is set when the refresh token is no good any more. When a refresh fails for another
+reason, such as the network or a 5xx, the tokens stay, and once the access token has expired a request fails with that
+reason: try later rather than ask the user to sign in.
 
 ## Packages
 

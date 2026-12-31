@@ -34,16 +34,27 @@ func TestRevokeTokensRevokesTheGrantWhereItWasIssuedAndNowhereElse(t *testing.T)
 		t.Errorf("revoked %v with %q", as.revoked, as.revokeAuths)
 	}
 
-	// The server moved to another authorization server, where a sign-in started: the tokens aren't its to revoke.
-	b, _ := store.Get(t.Context(), "install", "discovery")
-	var d map[string]any
-	_ = json.Unmarshal(b, &d)
-	d["authorizationServer"] = "https://elsewhere.example"
-	b, _ = json.Marshal(d)
-	_ = store.Set(t.Context(), "install", "discovery", b)
-	as.revoked = nil
-	if got, err := oauth.RevokeTokens(t.Context(), revoke); got != reports.OutcomeForgotten || err != nil || len(as.revoked) != 0 {
-		t.Errorf("after a move: %q, %v, revoked %v", got, err, as.revoked)
+	for _, tc := range []struct {
+		name   string
+		change func(d, metadata map[string]any)
+		want   reports.OutcomeKind
+	}{
+		{"loopback over http", func(_, m map[string]any) { m["revocation_endpoint"] = "http://127.0.0.1:9/revoke" }, reports.OutcomeRemoved},
+		{"http elsewhere", func(_, m map[string]any) { m["revocation_endpoint"] = "http://as.example/revoke" }, reports.OutcomeForgotten},
+		// Where a sign-in started: the tokens aren't its to revoke.
+		{"moved to another authorization server", func(d, _ map[string]any) { d["authorizationServer"] = "https://elsewhere.example" }, reports.OutcomeForgotten},
+	} {
+		b, _ := store.Get(t.Context(), "install", "discovery")
+		var d map[string]any
+		_ = json.Unmarshal(b, &d)
+		tc.change(d, d["metadata"].(map[string]any))
+		b, _ = json.Marshal(d)
+		_ = store.Set(t.Context(), "install", "discovery", b)
+		as.revoked = nil
+		got, err := oauth.RevokeTokens(t.Context(), revoke)
+		if got != tc.want || err != nil || (len(as.revoked) == 1) != (tc.want == reports.OutcomeRemoved) {
+			t.Errorf("%s: %q, %v, revoked %v", tc.name, got, err, as.revoked)
+		}
 	}
 
 	// A DCR client's secret, registered at one authorization server, isn't sent to another that issued the tokens.
@@ -52,7 +63,7 @@ func TestRevokeTokensRevokesTheGrantWhereItWasIssuedAndNowhereElse(t *testing.T)
 	if _, _, err := signIn(t, as, store, "install", dcr); err != nil {
 		t.Fatal(err)
 	}
-	b, _ = json.Marshal(oauth.Client{ID: "registered-1", Secret: "dcr-secret", Issuer: "https://old-as.example"}) //nolint:gosec // G117: a test's made-up secret
+	b, _ := json.Marshal(oauth.Client{ID: "registered-1", Secret: "dcr-secret", Issuer: "https://old-as.example"}) //nolint:gosec // G117: a test's made-up secret
 	_ = store.Set(t.Context(), "install", "client", b)
 	got, err := oauth.RevokeTokens(t.Context(), oauth.RevokeOptions{Store: store, Install: "install", SignIn: dcr,
 		HTTPClient: as.client()})

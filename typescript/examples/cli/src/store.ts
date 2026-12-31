@@ -5,7 +5,7 @@
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
-import type { InstallAuth, OAuthClientInformation, OAuthStore, plan } from "@prong/client";
+import type { InstallAuth, OAuthStore, plan } from "@prong/client";
 
 /** Installed is a plugin as the sample installed it: its release, the plan's installId, and the plan's servers. */
 export type Installed = Pick<plan.Plan, "plugin" | "seq" | "installId" | "servers">;
@@ -13,7 +13,6 @@ export type Installed = Pick<plan.Plan, "plugin" | "seq" | "installId" | "server
 interface Saved {
   installs: Record<string, Installed>;
   auth: Record<string, Partial<InstallAuth>>;
-  clients: Record<string, OAuthClientInformation>;
 }
 
 export class LocalStore implements OAuthStore {
@@ -28,7 +27,7 @@ export class LocalStore implements OAuthStore {
   static async open(dir: string): Promise<LocalStore> {
     await mkdir(dir, { recursive: true, mode: 0o700 });
     const file = join(dir, "state.json");
-    let saved: Saved = { installs: {}, auth: {}, clients: {} };
+    let saved: Saved = { installs: {}, auth: {} };
     try {
       saved = JSON.parse(await readFile(file, "utf8"));
     } catch (e) {
@@ -73,16 +72,6 @@ export class LocalStore implements OAuthStore {
     await this.save();
   }
 
-  async client(issuer: string, redirectUrl: string) {
-    return this.saved.clients[clientKey(issuer, redirectUrl)];
-  }
-
-  async setClient(issuer: string, redirectUrl: string, client: OAuthClientInformation | undefined) {
-    if (client) this.saved.clients[clientKey(issuer, redirectUrl)] = client;
-    else delete this.saved.clients[clientKey(issuer, redirectUrl)];
-    await this.save();
-  }
-
   // Within this process only: two commands run at once against the same file would each write their own copy.
   lock<T>(install: string, fn: () => Promise<T>): Promise<T> {
     const run = (this.locks.get(install) ?? Promise.resolve()).then(fn);
@@ -102,10 +91,6 @@ export class LocalStore implements OAuthStore {
     this.saving = this.saving.then(write, write);
     return this.saving;
   }
-}
-
-function clientKey(issuer: string, redirectUrl: string): string {
-  return `${issuer} ${redirectUrl}`;
 }
 
 /** authKey is the key a server's sign-in is kept under: one per plugin and server, for the sample's one user. */

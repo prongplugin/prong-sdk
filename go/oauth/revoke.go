@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -31,9 +32,10 @@ type RevokeOptions struct {
 
 // RevokeTokens revokes an install's grant at the authorization server that issued its tokens (RFC 7009), for an
 // uninstall, and says which outcome to report for it: removed when the authorization server revoked it or there was
-// none, forgotten when it offers no revocation endpoint or didn't say it had. The client's secret is sent only to the
-// authorization server it's registered with. It leaves the store as it was: drop the install's sign-in after it. It
-// fails only when the store does.
+// none, forgotten when it offers no revocation endpoint, or not an https one, or didn't say it had. The client's secret
+// is sent only to the authorization server it's registered with. It leaves the store as it was: drop the install's
+// sign-in after it. It takes the store's lock for the install, so that it isn't revoking a token a refresh is replacing:
+// don't call it holding that. It fails only when the store does.
 //
 //	outcome, err := oauth.RevokeTokens(ctx, oauth.RevokeOptions{Store: store, Install: userID + ":" + server,
 //		SignIn: &p.Servers[server].SignIn})
@@ -41,6 +43,15 @@ func RevokeTokens(ctx context.Context, o RevokeOptions) (reports.OutcomeKind, er
 	if o.Store == nil || o.Install == "" {
 		return "", errors.New("oauth: Store and Install are required")
 	}
+	var outcome reports.OutcomeKind
+	err := o.Store.Lock(ctx, o.Install, func(ctx context.Context) (err error) {
+		outcome, err = revokeTokens(ctx, o)
+		return err
+	})
+	return outcome, err
+}
+
+func revokeTokens(ctx context.Context, o RevokeOptions) (reports.OutcomeKind, error) {
 	get := func(key string, v any) (bool, error) {
 		b, err := o.Store.Get(ctx, o.Install, key)
 		if err != nil || b == nil {
@@ -60,7 +71,7 @@ func RevokeTokens(ctx context.Context, o RevokeOptions) (reports.OutcomeKind, er
 		return "", err
 	}
 	at := d.AuthorizationServer
-	if at == "" || d.Metadata == nil || d.Metadata.RevocationEndpoint == "" || t.Issuer != "" && !sameIssuer(t.Issuer, at) {
+	if at == "" || d.Metadata == nil || !secure(d.Metadata.RevocationEndpoint) || t.Issuer != "" && !sameIssuer(t.Issuer, at) {
 		return reports.OutcomeForgotten, nil
 	}
 	var id string
@@ -128,6 +139,17 @@ func RevokeTokens(ctx context.Context, o RevokeOptions) (reports.OutcomeKind, er
 		return reports.OutcomeRemoved, nil
 	}
 	return reports.OutcomeForgotten, nil
+}
+
+// secure says an endpoint can be sent a token or a secret: it's https, or on this machine. The MCP SDK holds the
+// authorization server's other endpoints to the same as it reads its metadata.
+func secure(endpoint string) bool {
+	u, err := url.Parse(endpoint)
+	if err != nil || u.Scheme != "http" {
+		return err == nil && u.Scheme == "https"
+	}
+	ip := net.ParseIP(u.Hostname())
+	return strings.EqualFold(u.Hostname(), "localhost") || ip != nil && ip.IsLoopback()
 }
 
 // revocationCredentials sends a client to the revocation endpoint: its secret only where both the URL discovery found

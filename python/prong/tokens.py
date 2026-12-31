@@ -13,7 +13,9 @@ The calls block; from async code, run them in a thread (asyncio.to_thread).
 
 from __future__ import annotations
 
+import ipaddress
 import json
+import re
 import time
 import urllib.error
 import urllib.request
@@ -42,7 +44,9 @@ class Tokens:
 
 class TokenError(Exception):
     """A token endpoint's refusal. reconnect says the code or refresh token is no good any more, so the user signs in
-    again (report the install as reconnect); otherwise it may be worth trying again later."""
+    again (report the install as reconnect); otherwise it may be worth trying again later. error is the OAuth error the
+    endpoint gave, or http_ and its status where it gave none that's well formed. description is this client's own,
+    never the endpoint's, whose answer can hold a credential."""
 
     def __init__(self, error: str, description: str | None, status: int, reconnect: bool) -> None:
         super().__init__(f"{error}: {description}" if description else error)
@@ -102,6 +106,8 @@ def authorization_url(server: Mapping[str, Any], client_id: str, redirect_uri: s
     endpoint = server.get("authorization_endpoint")
     if not endpoint:
         raise AgentClientError("the metadata names no authorization endpoint")
+    if not _secure(endpoint):
+        raise AgentClientError(f"the authorization endpoint isn't https: {endpoint}")
     q = {"response_type": "code", "client_id": client_id, "redirect_uri": redirect_uri, "state": state,
          "code_challenge": code_challenge, "code_challenge_method": "S256"}
     if scopes:
@@ -188,11 +194,10 @@ def _answer(status: int, text: str) -> dict[str, Any]:
     if not isinstance(body, dict):
         body = {}
     # GitHub sends its errors with 200, and Slack says {"ok": false, "error": ...}.
-    error = body.get("error") if isinstance(body.get("error"), str) else ("unknown_error" if body.get("ok") is False else None)
-    if error or not 200 <= status < 300:
-        code = error or f"http_{status}"
-        description = body.get("error_description") if isinstance(body.get("error_description"), str) else None
-        raise TokenError(code, description, status, code in _GONE)
+    error, failed = body.get("error"), not 200 <= status < 300
+    if failed or (isinstance(error, str) and error) or body.get("ok") is False:
+        code = _error_code(error) or (f"http_{status}" if failed else "unknown_error")
+        raise TokenError(code, None, status, code in _GONE)
     # Slack's oauth.v2.access puts the bot's token at the top and the user's under authed_user; its
     # oauth.v2.user.access puts the user's at the top. The user's is the one an install signs in with.
     user = body.get("authed_user")
@@ -200,3 +205,19 @@ def _answer(status: int, text: str) -> dict[str, Any]:
     if not t.get("access_token"):
         raise TokenError("no_access_token", "the token endpoint answered without an access token", status, False)
     return t
+
+
+def _error_code(value: Any) -> str | None:
+    """value if it's a well-formed OAuth error code, not some other part of an answer."""
+    return value if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", value) else None
+
+
+def _secure(endpoint: str) -> bool:
+    """Whether an endpoint can be sent a token or a secret: it's https, or on this machine."""
+    u = urlparse(endpoint)
+    if u.scheme != "http":
+        return u.scheme == "https"
+    try:
+        return u.hostname == "localhost" or ipaddress.ip_address(u.hostname or "").is_loopback
+    except ValueError:
+        return False

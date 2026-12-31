@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -20,6 +21,7 @@ import (
 	"github.com/prongplugin/prong-sdk/go/oauth"
 	"github.com/prongplugin/prong-sdk/go/plan"
 	"github.com/prongplugin/prong-sdk/go/plugin"
+	"github.com/prongplugin/prong-sdk/go/reports"
 )
 
 const (
@@ -49,6 +51,8 @@ type authorizationServer struct {
 	revokeAuths []string
 	// refreshing holds refreshes until it's closed.
 	refreshing chan struct{}
+	// answers replace what a path answers.
+	answers map[string]func() *http.Response
 }
 
 func (as *authorizationServer) client() *http.Client {
@@ -65,6 +69,9 @@ func (as *authorizationServer) serve(r *http.Request) (*http.Response, error) {
 	issuer := as.issuer
 	if issuer == "" {
 		issuer = "https://as.example"
+	}
+	if answer := as.answers[r.URL.Path]; answer != nil {
+		return answer(), nil
 	}
 	switch {
 	case strings.HasPrefix(r.URL.Path, "/.well-known/oauth-protected-resource"):
@@ -172,25 +179,24 @@ func accessToken(t *testing.T, h *oauth.Handler) string {
 	return tok.AccessToken
 }
 
-func TestDCRRegistersOncePerAuthorizationServerAndAsksForThePlansScopesWithPKCE(t *testing.T) {
+// A server names whatever authorization server it likes, so a client shared between installs would let one plugin's
+// server be given tokens on the strength of another's sign-in.
+func TestEachInstallRegistersItsOwnClientAndAsksForThePlansScopesWithPKCE(t *testing.T) {
 	as := &authorizationServer{}
 	store := &oauth.MemoryStore{}
-	for _, install := range []string{"first", "second"} {
-		h, sent, err := signIn(t, as, store, install, &plan.SignIn{Use: plugin.RegistrationDCR, Scopes: []string{"read"}})
+	for _, tc := range []struct{ install, client string }{{"first", "registered-1"}, {"second", "registered-2"}, {"first", "registered-1"}} {
+		h, sent, err := signIn(t, as, store, tc.install, &plan.SignIn{Use: plugin.RegistrationDCR, Scopes: []string{"read"}})
 		if err != nil {
 			t.Fatal(err)
 		}
 		q := sent.Query()
-		if q.Get("client_id") != "registered-1" || q.Get("scope") != "read" || q.Get("code_challenge_method") != "S256" ||
+		if q.Get("client_id") != tc.client || q.Get("scope") != "read" || q.Get("code_challenge_method") != "S256" ||
 			q.Get("resource") != serverURL {
-			t.Errorf("sent the user to %s", sent)
+			t.Errorf("%s: sent the user to %s", tc.install, sent)
 		}
 		if got := accessToken(t, h); got != "access-0" {
 			t.Errorf("access token %q", got)
 		}
-	}
-	if as.registrations != 1 {
-		t.Errorf("%d registrations, want 1", as.registrations)
 	}
 }
 
@@ -230,9 +236,18 @@ func expireIn(t *testing.T, store oauth.Store, install, refreshToken string, d t
 // signedIn is another handler for the install signIn signed in.
 func signedIn(t *testing.T, as *authorizationServer, store oauth.Store, refreshBefore time.Duration) *oauth.Handler {
 	t.Helper()
-	h, err := oauth.NewHandler(oauth.Options{Store: store, Install: "install", SignIn: &plan.SignIn{Use: plugin.RegistrationDCR},
-		RedirectURL: "http://127.0.0.1:8765/callback", HTTPClient: as.client(), RefreshBefore: refreshBefore,
-		Redirect: func(context.Context, oauth.Authorization) (*oauth.Callback, error) { return nil, nil }})
+	return signedInAs(t, as, store, &plan.SignIn{Use: plugin.RegistrationDCR}, func(o *oauth.Options) { o.RefreshBefore = refreshBefore })
+}
+
+func signedInAs(t *testing.T, as *authorizationServer, store oauth.Store, signIn *plan.SignIn, opts ...func(*oauth.Options)) *oauth.Handler {
+	t.Helper()
+	o := oauth.Options{Store: store, Install: "install", SignIn: signIn, RedirectURL: "http://127.0.0.1:8765/callback",
+		HTTPClient: as.client(),
+		Redirect:   func(context.Context, oauth.Authorization) (*oauth.Callback, error) { return nil, nil }}
+	for _, f := range opts {
+		f(&o)
+	}
+	h, err := oauth.NewHandler(o)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -404,6 +419,9 @@ func TestSignInFinishedLater(t *testing.T) {
 	if !errors.Is(err, oauth.ErrSignInStarted) {
 		t.Fatalf("Authorize = %v, want ErrSignInStarted", err)
 	}
+	if ok, err := h.SignedIn(t.Context()); ok || err != nil {
+		t.Errorf("SignedIn = %v, %v before the user came back", ok, err)
+	}
 	if err := h.Finish(t.Context(), oauth.Callback{Code: "code", State: "forged"}); err == nil {
 		t.Error("finished with another state")
 	}
@@ -412,6 +430,9 @@ func TestSignInFinishedLater(t *testing.T) {
 	}
 	if err := h.Finish(t.Context(), oauth.Callback{Code: "code", State: started.State}); err == nil {
 		t.Error("finished twice with one state")
+	}
+	if ok, err := h.SignedIn(t.Context()); !ok || err != nil {
+		t.Errorf("SignedIn = %v, %v once they had", ok, err)
 	}
 	if got := accessToken(t, h); got != "access-0" {
 		t.Errorf("access token %q", got)
@@ -510,5 +531,222 @@ func TestAdopt(t *testing.T) {
 	}
 	if took, err := held.Adopt(t.Context(), mine); took || !errors.As(err, &refused) {
 		t.Errorf("another client's tokens: %v, %v", took, err)
+	}
+}
+
+// Without metadata, the authorization server's issuer is where discovery found it.
+func TestIssMustBeTheAuthorizationServersWhereItsThere(t *testing.T) {
+	for _, tc := range []struct {
+		name, iss  string
+		noMetadata bool
+		ok         bool
+	}{
+		{"another's", "https://elsewhere.example", false, false},
+		{"another's, without metadata", "https://elsewhere.example", true, false},
+		{"its own, without metadata", "https://as.example/", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			as := &authorizationServer{}
+			if tc.noMetadata {
+				as.answers = map[string]func() *http.Response{
+					"/.well-known/oauth-authorization-server": func() *http.Response { return reply(404, nil) }}
+			}
+			_, _, err := signIn(t, as, &oauth.MemoryStore{}, "install", &plan.SignIn{Use: plugin.RegistrationDCR}, func(o *oauth.Options) {
+				redirect := o.Redirect
+				o.Redirect = func(ctx context.Context, a oauth.Authorization) (*oauth.Callback, error) {
+					cb, err := redirect(ctx, a)
+					cb.Iss = tc.iss
+					return cb, err
+				}
+			})
+			if (err == nil) != tc.ok || (len(as.forms) == 1) != tc.ok {
+				t.Errorf("%v, %d token requests", err, len(as.forms))
+			}
+		})
+	}
+}
+
+// Finish and RevokeTokens wait for a refresh that's running: it would otherwise replace a new sign-in's tokens with the
+// old one's, or leave the ones it gets unrevoked.
+func TestFinishAndRevokeWaitForARefresh(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		dcr := &plan.SignIn{Use: plugin.RegistrationDCR}
+		as, store := &authorizationServer{}, &oauth.MemoryStore{}
+		h, _, err := signIn(t, as, store, "install", dcr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		refresh := func(meanwhile func()) {
+			t.Helper()
+			as.refreshing = make(chan struct{})
+			var wg sync.WaitGroup
+			wg.Go(func() {
+				if _, err := h.Refresh(context.Background()); err != nil {
+					t.Error(err)
+				}
+			})
+			synctest.Wait()
+			sent := len(as.forms) + len(as.revoked)
+			wg.Go(meanwhile)
+			synctest.Wait()
+			if len(as.forms)+len(as.revoked) != sent {
+				t.Errorf("sent %v and %v during a refresh", as.forms, as.revoked)
+			}
+			close(as.refreshing)
+			wg.Wait()
+		}
+		var started oauth.Authorization
+		if _, _, err := signIn(t, as, store, "install", dcr, func(o *oauth.Options) {
+			redirect := o.Redirect
+			o.Redirect = func(ctx context.Context, a oauth.Authorization) (*oauth.Callback, error) {
+				started = a
+				_, _ = redirect(ctx, a)
+				// The user has all day: the lock is free meanwhile.
+				return nil, store.Lock(ctx, "install", func(context.Context) error { return nil })
+			}
+		}); !errors.Is(err, oauth.ErrSignInStarted) {
+			t.Fatal(err)
+		}
+		refresh(func() {
+			if err := h.Finish(context.Background(), oauth.Callback{Code: "code", State: started.State}); err != nil {
+				t.Error(err)
+			}
+		})
+		refresh(func() {
+			got, err := oauth.RevokeTokens(context.Background(), oauth.RevokeOptions{Store: store, Install: "install", SignIn: dcr, HTTPClient: as.client()})
+			if got != reports.OutcomeRemoved || err != nil {
+				t.Errorf("RevokeTokens = %q, %v", got, err)
+			}
+		})
+	})
+}
+
+// What an authorization server answers can hold a client's secret or a token, and errors end up in logs.
+func TestErrorsQuoteNoAnswer(t *testing.T) {
+	for _, tc := range []struct {
+		path   string
+		status int
+		body   string
+		want   string
+	}{
+		{"/register", 500, `{"client_secret":"s3cret"}`, "HTTP 500"},
+		{"/register", 201, `{"client_id":"c","client_secret":"s3cret"`, "HTTP 201"},
+		{"/register", 400, `{"error":"invalid_redirect_uri","error_description":"s3cret"}`, "invalid_redirect_uri (HTTP 400)"},
+		{"/register", 400, `{"error":"no s3cret for you"}`, "HTTP 400"},
+		{"/token", 502, `<p>s3cret</p>`, "http_502"},
+		{"/token", 400, `{"error":"invalid_request","error_description":"s3cret"}`, "invalid_request"},
+		{"/token", 400, `{"error":"no s3cret for you"}`, "http_400"},
+	} {
+		as := &authorizationServer{answers: map[string]func() *http.Response{tc.path: func() *http.Response {
+			return &http.Response{StatusCode: tc.status, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(tc.body))}
+		}}}
+		_, _, err := signIn(t, as, &oauth.MemoryStore{}, "install", &plan.SignIn{Use: plugin.RegistrationDCR})
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s answering %d %s: %v, want %s", tc.path, tc.status, tc.body, err, tc.want)
+		}
+		for ; err != nil; err = errors.Unwrap(err) {
+			if strings.Contains(fmt.Sprintf("%+v %#v", err, err), "s3cret") {
+				t.Errorf("%s answering %d %s: %#v quotes it", tc.path, tc.status, tc.body, err)
+			}
+		}
+	}
+}
+
+// An authorization server that's down hasn't ended the sign-in: the user isn't asked to sign in again.
+func TestTokensSaysWhyAnExpiredTokenCouldntBeRefreshed(t *testing.T) {
+	as, store := &authorizationServer{}, &oauth.MemoryStore{}
+	h, _, err := signIn(t, as, store, "install", &plan.SignIn{Use: plugin.RegistrationDCR})
+	if err != nil {
+		t.Fatal(err)
+	}
+	as.answers = map[string]func() *http.Response{"/token": func() *http.Response { return reply(503, nil) }}
+	expireIn(t, store, "install", "", 30*time.Second)
+	if got := accessToken(t, h); got != "access-0" {
+		t.Errorf("access token %q while it's still good", got)
+	}
+	expireIn(t, store, "install", "", -time.Second)
+	ts, err := h.TokenSource(t.Context())
+	var te *oauth.TokenError
+	if ts != nil || !errors.As(err, &te) || te.Status != 503 || te.Reconnect {
+		t.Errorf("TokenSource = %v, %v; want the 503", ts, err)
+	}
+	as.answers = nil
+	if got := accessToken(t, h); got != "access-1" {
+		t.Errorf("access token %q once it's back", got)
+	}
+}
+
+// transactional is a store whose lock is a transaction: what fn wrote is lost when it fails.
+type transactional struct{ *oauth.MemoryStore }
+
+func (s transactional) Lock(ctx context.Context, install string, fn func(context.Context) error) error {
+	return s.MemoryStore.Lock(ctx, install, func(ctx context.Context) error {
+		kept := map[string][]byte{}
+		for _, k := range []string{"client", "tokens", "verifier", "state", "discovery"} {
+			kept[k], _ = s.Get(ctx, install, k)
+		}
+		err := fn(ctx)
+		if err != nil {
+			for k, v := range kept {
+				_ = s.Set(ctx, install, k, v)
+			}
+		}
+		return err
+	})
+}
+
+// A client the authorization server has deleted is registered again at the next sign-in, unless it was supplied.
+func TestARefusedClientIsForgottenUnlessItWasSupplied(t *testing.T) {
+	theirs := &oauth.Client{ID: "theirs", Secret: "s3cret", Issuer: "https://as.example"}
+	for _, tc := range []struct {
+		name   string
+		use    plugin.Registration
+		client *oauth.Client
+		want   string
+	}{
+		{"registered", plugin.RegistrationDCR, nil, "registered-2"},
+		{"the customer's", plugin.RegistrationCustomerRegistered, theirs, "theirs"},
+		{"set by the agent", plugin.RegistrationDCR, theirs, "theirs"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			as, store, si := &authorizationServer{}, transactional{&oauth.MemoryStore{}}, &plan.SignIn{Use: tc.use}
+			if tc.client != nil {
+				if err := signedIn(t, as, store, 0).SetClient(t.Context(), *tc.client); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.use == plugin.RegistrationCustomerRegistered {
+				// As one saved before clients were marked as supplied.
+				raw := `{"client_id": "theirs", "client_secret": "s3cret", "issuer": "https://as.example"}`
+				if err := store.Set(t.Context(), "install", "client", []byte(raw)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			gone := map[string]func() *http.Response{"/token": func() *http.Response { return reply(401, map[string]any{"error": "invalid_client"}) }}
+			again := func(when string) {
+				t.Helper()
+				as.answers = nil
+				_, sent, err := signIn(t, as, store, "install", si)
+				if err != nil || sent.Query().Get("client_id") != tc.want {
+					t.Errorf("after a refusal at %s: %v, sent to %v, want client %s", when, err, sent, tc.want)
+				}
+			}
+			as.answers = gone
+			if _, _, err := signIn(t, as, store, "install", si); err == nil {
+				t.Fatal("signed in with a refused client")
+			}
+			again("the token exchange")
+
+			as.answers = gone
+			_, err := signedInAs(t, as, store, si).Refresh(t.Context())
+			var te *oauth.TokenError
+			if !errors.As(err, &te) || te.Reconnect != (tc.client == nil) {
+				t.Errorf("Refresh = %v, want a reconnect only for a client that can be registered again", err)
+			}
+			if tc.client == nil {
+				tc.want = "registered-3"
+			}
+			again("a refresh")
+		})
 	}
 }

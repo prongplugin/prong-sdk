@@ -5,7 +5,7 @@
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
 
-import { UnauthorizedError } from "@modelcontextprotocol/sdk/client/auth.js";
+import { auth, UnauthorizedError } from "@modelcontextprotocol/sdk/client/auth.js";
 import { Client as McpClient } from "@modelcontextprotocol/sdk/client/index.js";
 import { SSEClientTransport } from "@modelcontextprotocol/sdk/client/sse.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
@@ -20,8 +20,9 @@ import {
 } from "@prong/client";
 
 /**
- * redirectPort is where the browser comes back to after sign-in. It's fixed, not picked at random each run, so that the
- * client registered by DCR, kept per authorization server and redirect URI, serves every sign-in.
+ * redirectPort is where the browser comes back to after sign-in. It's fixed, not picked at random each run, since a
+ * client signs in only with the redirect URI it's registered with. An agent with users gives each plugin a path of its
+ * own; this one keeps to one, which a client a plugin's developer registered for command-line agents may name.
  */
 export const redirectPort = Number(process.env.PRONG_REDIRECT_PORT ?? 8976);
 const redirectUrl = `http://127.0.0.1:${redirectPort}/callback`;
@@ -76,7 +77,16 @@ export async function connect(
 
   const first = transport(server.remote, provider);
   try {
-    return await open(first);
+    const mcp = await open(first);
+    if (!provider || !options.signIn || (await provider.signedIn())) return mcp;
+    // This server lists its tools to anyone, and would ask for the sign-in only when one is called.
+    await mcp.close();
+    await auth(provider, {
+      serverUrl: server.remote.url,
+      scope: await provider.signInScope(),
+      fetchFn: provider.fetch,
+    });
+    if (!signInUrl) throw new Error("the server didn't ask for a sign-in");
   } catch (e) {
     if (!(e instanceof UnauthorizedError && provider && signInUrl)) throw failed(e);
   }
@@ -184,7 +194,12 @@ async function userSignsIn(
         outcome: "failedSignIn",
         reason: "other",
       });
-    if (!(await provider.verifyState(q.get("state") ?? "")))
+    const known = await provider
+      .verifyState(q.get("state") ?? "", q.get("iss") ?? undefined)
+      .catch((e: unknown) => {
+        throw failed(e);
+      });
+    if (!known)
       throw new ConnectError("The sign-in came back with a state it wasn't sent with.", {
         outcome: "failedSignIn",
         reason: "other",
